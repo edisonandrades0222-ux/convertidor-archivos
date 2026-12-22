@@ -1,4 +1,5 @@
 import io
+import itertools
 import os
 import shutil
 import subprocess
@@ -75,11 +76,24 @@ def _patch_entitydb():
     try:
         from ezdxf import entitydb
         orig_add = entitydb.EntityDB.add
+        handles_libres = itertools.count(0x70000000)
         def patched_add(self, entity):
             if hasattr(entity, 'dxf') and getattr(entity.dxf, 'handle', None) == '0':
-                entity.dxf.handle = self.next_handle()
+                # Muy por sobre los del plano: next_handle() parte en 1 y, durante la
+                # carga, choca con identificadores que todavía no se han leído
+                entity.dxf.handle = "%X" % next(handles_libres)
             return orig_add(self, entity)
         entitydb.EntityDB.add = patched_add
+
+        # Capas, estilos o tipos de línea que LibreDWG entrega sin nombre: sin esto
+        # un solo registro así impide abrir el plano completo.
+        from ezdxf.sections.table import Table
+        orig_append = Table._append
+        def patched_append(self, entry):
+            if not isinstance(entry.dxf.get('name'), str):
+                entry.dxf.name = f"SIN_NOMBRE_{entry.dxf.get('handle') or id(entry)}"
+            return orig_append(self, entry)
+        Table._append = patched_append
         _ENTITYDB_PATCHED = True
     except Exception:
         pass
@@ -187,6 +201,55 @@ def _get_page_for_layout(lay, paper_size="Auto", orientation="landscape"):
     else:
         return layout.Page(max(w, h), min(w, h))
 
+def _orientar_segun_contenido(page, caja):
+    """
+    Gira la hoja si el dibujo es apaisado y la hoja vertical (o al revés): muchos planos
+    guardan el papel en vertical aunque la lámina se imprime acostada.
+    """
+    from ezdxf.addons.drawing import layout
+    w, h = page.width_in_mm, page.height_in_mm
+    if caja.has_data and (caja.size.x - caja.size.y) * (w - h) < 0:
+        return layout.Page(h, w)
+    return page
+
+def _quitar_elementos_lejanos(backend):
+    """
+    En el Espacio Modelo es común que queden elementos perdidos a kilómetros del dibujo,
+    que lo dejarían como un punto en la hoja. Si unos pocos agrandan el encuadre más de
+    3 veces, se descartan. Retorna cuántos se quitaron.
+    """
+    import numpy as np
+    cajas = [(r, r.bbox()) for r in backend.records]
+    cajas = [(r, b) for r, b in cajas if b.has_data]
+    if len(cajas) < 50:
+        return 0
+    m = np.array([(b.extmin.x, b.extmin.y, b.extmax.x, b.extmax.y) for _, b in cajas])
+    bajo, alto = np.percentile(m[:, :2], 2, axis=0), np.percentile(m[:, 2:], 98, axis=0)
+    margen = np.maximum((alto - bajo) * 0.5, max(alto - bajo) * 0.1)
+    dentro = np.all((m[:, :2] >= bajo - margen) & (m[:, 2:] <= alto + margen), axis=1)
+    fuera = int((~dentro).sum())
+    if not fuera or fuera > len(cajas) * 0.02:
+        return 0
+    total = m[:, 2:].max(axis=0) - m[:, :2].min(axis=0)
+    util = m[dentro][:, 2:].max(axis=0) - m[dentro][:, :2].min(axis=0)
+    if not np.any(total > util * 3):
+        return 0
+    backend.records = [r for (r, _), ok in zip(cajas, dentro) if ok]
+    return fuera
+
+def _corregir_fondos_de_texto(doc, monocromo):
+    """
+    Los MTEXT con fondo (máscara) pueden traer una escala corrupta que tapa el plano entero.
+    En monocromo la máscara saldría negra, así que se elimina.
+    """
+    for e in doc.entitydb.values():
+        if e.dxftype() != "MTEXT" or not e.dxf.hasattr("bg_fill"):
+            continue
+        if monocromo:
+            e.dxf.discard("bg_fill")
+        elif not 1 <= e.dxf.get("box_fill_scale", 1.5) <= 5:
+            e.dxf.box_fill_scale = 1.5
+
 def _tiene_contenido(lay):
     """Una lámina solo con su ventana principal (o sin nada) está en blanco."""
     tipos = [e.dxftype() for e in lay]
@@ -244,6 +307,8 @@ def dxf_to_pdf(
     from ezdxf.addons.drawing import Frontend, RenderContext
     from ezdxf.addons.drawing.config import Configuration, ColorPolicy, BackgroundPolicy
     from ezdxf.addons.drawing.pymupdf import PyMuPdfBackend
+    from ezdxf.bbox import Cache
+    from converters.cad_pdf_backend import PdfRapidoBackend
 
     dxf_path = Path(dxf_path)
     if not output_pdf_path:
@@ -256,7 +321,9 @@ def dxf_to_pdf(
         progress_callback(f"Cargando plano CAD: {dxf_path.name}...")
 
     doc = load_dxf_document(dxf_path)
+    _corregir_fondos_de_texto(doc, color_mode == "monochrome")
     ctx = RenderContext(doc)
+    cajas = Cache()  # evita recalcular todo el modelo en cada ventana de la lámina
 
     c_policy = ColorPolicy.BLACK if color_mode == "monochrome" else ColorPolicy.COLOR
     cfg = Configuration(
@@ -273,15 +340,24 @@ def dxf_to_pdf(
         error = None
         page_to_use = _get_page_for_layout(lay_to_draw, paper_size, orientation)
 
-        # 1. Intentar PyMuPdfBackend (motor vectorial ultra nítido y rápido)
+        # 1. Motor propio: mismo dibujo que ezdxf, escrito directo al PDF (mucho más rápido)
         try:
-            backend = PyMuPdfBackend()
-            frontend = Frontend(ctx, backend, config=cfg)
+            backend = PdfRapidoBackend()
+            frontend = Frontend(ctx, backend, config=cfg, bbox_cache=cajas)
             frontend.draw_layout(lay_to_draw, finalize=True)
             if len(backend.records) > 0:
-                pdf_b = backend.get_pdf_bytes(page_to_use)
+                if not getattr(lay_to_draw, "is_any_paperspace", False):
+                    lejanos = _quitar_elementos_lejanos(backend)
+                    if lejanos and progress_callback:
+                        progress_callback(f"Advertencia: se omitieron {lejanos} elementos sueltos muy lejos del dibujo, para que el plano se vea a buen tamaño.")
+                pagina = page_to_use
+                if paper_size == "Auto":
+                    pagina = _orientar_segun_contenido(page_to_use, backend.player().bbox())
+                pdf_b = backend.get_pdf_bytes(pagina)
                 if pdf_b and len(pdf_b) > 200:
                     return pdf_b
+            elif getattr(lay_to_draw, "is_any_paperspace", False):
+                return None  # lámina en blanco: no agrega una hoja vacía al PDF
         except Exception as e:
             error = e
 
@@ -566,7 +642,7 @@ def dxf_to_dwg(dxf_path, output_dwg_path=None, progress_callback=None):
 def dxf_to_image(dxf_path, output_img_path=None, img_format="png", dpi=300, progress_callback=None):
     from ezdxf.addons.drawing import Frontend, RenderContext
     from ezdxf.addons.drawing.config import Configuration, ColorPolicy, BackgroundPolicy
-    from ezdxf.addons.drawing.pymupdf import PyMuPdfBackend
+    from converters.cad_pdf_backend import PdfRapidoBackend
 
     dxf_path = Path(dxf_path)
     if not output_img_path:
@@ -577,11 +653,13 @@ def dxf_to_image(dxf_path, output_img_path=None, img_format="png", dpi=300, prog
     doc = load_dxf_document(dxf_path)
     from ezdxf.addons.drawing import layout
     page = layout.Page(*PAPER_SIZES["A3"])
+    _corregir_fondos_de_texto(doc, True)
     ctx = RenderContext(doc)
     cfg = Configuration(color_policy=ColorPolicy.BLACK, background_policy=BackgroundPolicy.WHITE, lineweight_scaling=0.5)
-    backend = PyMuPdfBackend()
+    backend = PdfRapidoBackend()
     frontend = Frontend(ctx, backend, config=cfg)
     frontend.draw_layout(doc.modelspace(), finalize=True)
+    _quitar_elementos_lejanos(backend)
     # El motor de dibujo solo entrega PNG; para JPG se convierte con Pillow
     png = backend.get_pixmap_bytes(page, fmt="png", dpi=dpi)
     if img_format.lower() in ("jpg", "jpeg"):

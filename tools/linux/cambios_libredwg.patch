@@ -1,0 +1,38 @@
+--- libredwg-0.14/src/out_dxf.c	2026-06-26 01:25:23.000000000 -0400
++++ lr14/src/out_dxf.c	2026-12-22 17:18:15.521632434 -0300
+@@ -3769,7 +3769,7 @@
+           }
+         else
+           LOG_ERROR ("BLOCK_HEADER %s first_owned_entity missing", _hdr->name);
+-        return DWG_ERR_INVALIDDWG;
++        return 0; /* omitir solo este bloque */
+       }
+     }
+ 
+@@ -3908,7 +3908,7 @@
+     }
+ 
+   ENDSEC ();
+-  return error;
++  return 0; /* no abortar el archivo completo */
+ }
+ 
+ static int
+@@ -3991,7 +3991,7 @@
+         }
+     }
+   ENDSEC ();
+-  return error;
++  return 0; /* no abortar el archivo completo */
+ }
+ 
+ // check for valid ownerhandle. set to 0 if not
+@@ -4032,7 +4032,7 @@
+         error |= dwg_dxf_object (dat, obj, &i);
+     }
+   ENDSEC ();
+-  return error;
++  return 0; /* no abortar el archivo completo */
+ }
+ 
+ // New ACDSDATA r2013+ section, with ACDSSCHEMA elements

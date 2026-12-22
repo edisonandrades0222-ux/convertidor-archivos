@@ -267,7 +267,7 @@ def test_dxf_a_dwg_con_cotas_y_bloques(tmp_path):
     vuelta = cad.load_dxf_document(cad.dwg_to_dxf(dwg, tmp_path / "v.dxf")).modelspace()
     assert vuelta.query("INSERT") and vuelta.query("LWPOLYLINE")
     assert any("ñandú" in x.text for x in vuelta.query("MTEXT"))
-    assert any("cotas" in a for a in avisos)
+    assert vuelta.query("DIMENSION") or any("cotas" in a for a in avisos)
 
 
 def test_dxf_a_dwg_informa_el_error(tmp_path):
@@ -686,3 +686,46 @@ def test_ui_clave_de_acceso(monkeypatch):
     at.text_input[0].set_value("clave-ñ")
     at.button[0].click().run()
     assert at.tabs and not at.exception
+
+
+# ========================================================= Planos reales
+def test_lector_dwg_incluido_en_linux():
+    from converters import dwg_setup
+    if sys.platform.startswith("linux"):
+        assert "tools/linux" in dwg_setup.get_dwg2dxf_path()
+
+
+@pytest.mark.parametrize("color", ["monochrome", "color"])
+def test_mascara_de_texto_corrupta_no_tapa_el_plano(tmp_path, color):
+    d = ezdxf.new("R2010")
+    m = d.modelspace()
+    for i in range(20):
+        m.add_line((0, i * 5), (100, i * 5))
+    t = m.add_mtext("NOTA", dxfattribs={"char_height": 3, "insert": (50, 50)})
+    t.dxf.bg_fill, t.dxf.box_fill_scale, t.dxf.bg_fill_color = 1, 2576980378.0, 5
+    d.saveas(tmp_path / "m.dxf")
+    cad.dxf_to_pdf(tmp_path / "m.dxf", tmp_path / "m.pdf", color_mode=color)
+    fondo_blanco_con_trazos(render((tmp_path / "m.pdf").read_bytes(), dpi=100))
+
+
+def test_elemento_perdido_no_achica_el_plano(tmp_path):
+    d = ezdxf.new("R2010")
+    m = d.modelspace()
+    for i in range(100):
+        m.add_line((0, i), (100, i))
+    m.add_line((900000, 900000), (900001, 900000))
+    d.saveas(tmp_path / "l.dxf")
+    avisos = []
+    cad.dxf_to_pdf(tmp_path / "l.dxf", tmp_path / "l.pdf", progress_callback=avisos.append)
+    assert any("se omitieron 1 " in a for a in avisos)
+    page = pymupdf.open(tmp_path / "l.pdf")[0]
+    assert max(x["rect"].width for x in page.get_drawings()) > 300
+
+
+def test_capas_sin_nombre_no_impiden_abrir(plano, tmp_path):
+    texto = plano.read_text(encoding="utf-8")
+    i = texto.index("AcDbLayerTableRecord")
+    j = texto.index("\n  2\n", i)
+    k = texto.index("\n", j + 5)
+    (tmp_path / "s.dxf").write_text(texto[:j] + texto[k:], encoding="utf-8")
+    assert len(cad.load_dxf_document(tmp_path / "s.dxf").modelspace()) == 3

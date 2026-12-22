@@ -1,4 +1,5 @@
 ﻿import os
+import platform
 import sys
 import shutil
 from pathlib import Path
@@ -26,11 +27,26 @@ def get_dwg2pdf_path():
         return str(local_exe)
     return shutil.which("dwg2pdf.exe") or shutil.which("dwg2pdf")
 
+def _incluido(nombre):
+    """
+    Ejecutable de LibreDWG 0.14 incluido en tools/linux. Se prefiere a cualquier otro:
+    las versiones anteriores pierden buena parte de los planos reales.
+    """
+    exe = Path(__file__).resolve().parent.parent / "tools" / "linux" / nombre
+    if not exe.is_file() or platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
+        return None
+    if not os.access(exe, os.X_OK):
+        try:
+            os.chmod(exe, 0o755)
+        except OSError:
+            return None
+    return str(exe)
+
 def get_dwg2dxf_path():
     """Retorna la ruta a dwg2dxf segun el sistema operativo."""
     # En Linux / Streamlit Cloud:
     if os.name != 'nt':
-        sys_exe = shutil.which("dwg2dxf")
+        sys_exe = _incluido("dwg2dxf") or shutil.which("dwg2dxf")
         if sys_exe:
             return sys_exe
         local_bin = BIN_DIR / "linux" / "bin" / "dwg2dxf"
@@ -74,7 +90,7 @@ def get_dwg2svg_path():
 def get_dxf2dwg_path():
     """Retorna la ruta a dxf2dwg segun el sistema operativo."""
     if os.name != 'nt':
-        sys_exe = shutil.which("dxf2dwg")
+        sys_exe = _incluido("dxf2dwg") or shutil.which("dxf2dwg")
         if sys_exe:
             return sys_exe
         local_bin = BIN_DIR / "linux" / "bin" / "dxf2dwg"
