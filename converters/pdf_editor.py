@@ -251,6 +251,43 @@ def add_permanent_redaction(
     page.add_redact_annot(native_rect, text=text, fill=c)
     page.apply_redactions()
 
+def _quedan_trazos_dentro(page: fitz.Page, rect: fitz.Rect) -> bool:
+    """Indica si sobreviven trazos vectoriales (líneas o curvas) completamente dentro del rectángulo."""
+    for dibujo in page.get_drawings():
+        if not dibujo["rect"].intersects(rect):
+            continue
+        for item in dibujo["items"]:
+            if item[0] in ("l", "c") and all(rect.contains(p) for p in item[1:]):
+                return True
+    return False
+
+def apply_editor_redactions(page: fitz.Page, redactions: List[Dict[str, float]]) -> bool:
+    """
+    Censura real: elimina del PDF el texto, los píxeles de imagen, los comentarios y los
+    campos de formulario que estén bajo cada caja {x, y, w, h} (puntos, coordenadas visuales).
+
+    Retorna True si bajo alguna caja quedaron trazos vectoriales que no se pudieron eliminar
+    (parte de un dibujo mayor, típico en planos CAD), para poder advertir al usuario.
+    """
+    rects = []
+    for r in redactions:
+        x, y, w, h = (float(r[k]) for k in ("x", "y", "w", "h"))
+        rects.append(map_rect(page, (x, y, x + w, y + h)).normalize())
+
+    for rect in rects:
+        for annot in list(page.annots() or []):
+            if annot.rect.intersects(rect):
+                page.delete_annot(annot)
+        for widget in list(page.widgets() or []):
+            if widget.rect.intersects(rect):
+                page.delete_widget(widget)
+
+    for rect in rects:
+        page.add_redact_annot(rect, fill=(0, 0, 0))
+    if rects:
+        page.apply_redactions()
+    return any(_quedan_trazos_dentro(page, rect) for rect in rects)
+
 def add_image_overlay(
     page: fitz.Page,
     rect: Any,

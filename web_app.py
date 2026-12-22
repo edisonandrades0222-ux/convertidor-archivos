@@ -1,5 +1,6 @@
 import os
 import sys
+import hashlib
 import tempfile
 import shutil
 import io
@@ -30,7 +31,7 @@ from converters.pdf_converter import pdf_to_docx, pdf_to_images, images_to_pdf, 
 from converters.image_converter import convert_image
 from converters.pdf_editor import (
     render_pdf_page_to_image, apply_all_figures_to_pdf,
-    apply_editor_overlay_to_page,
+    apply_editor_overlay_to_page, apply_editor_redactions,
     draw_vector_arrow, draw_vector_circle, draw_vector_rect,
     draw_vector_line, add_vector_text, add_permanent_redaction, add_image_overlay
 )
@@ -60,7 +61,7 @@ except ImportError as _e2:
 try:
     from converters.word_editor import (
         extract_pdf_to_document_data, compile_html_to_pdf,
-        compile_html_to_docx, gemini_ai_word_assistant
+        compile_html_to_docx, text_to_html, PagedText, gemini_ai_word_assistant
     )
 except ImportError as _e3:
     import traceback
@@ -123,6 +124,27 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+def guardar_vista_word():
+    """Traspasa lo escrito en el cuadro de texto a la página (o documento) que se estaba editando."""
+    ss = st.session_state
+    texto = ss.get("word_editor_textarea")
+    if "word_doc" not in ss or ss.get("word_view") is None or texto is None or texto == ss.get("word_loaded"):
+        return
+    if ss["word_view"] == 0:
+        ss["word_doc"].full_text = texto
+    else:
+        ss["word_doc"].set_page(ss["word_view"] - 1, texto)
+    ss["word_loaded"] = texto
+
+def reemplazar_vista_word(vista, texto):
+    """Cambia el texto de la vista desde un botón y fuerza a recargar el cuadro de texto."""
+    if vista == 0:
+        st.session_state["word_doc"].full_text = texto
+    else:
+        st.session_state["word_doc"].set_page(vista - 1, texto)
+    st.session_state["word_view"] = None
+    st.rerun()
+
 # Encabezado principal
 col_t1, col_t2 = st.columns([4, 1])
 with col_t1:
@@ -170,6 +192,7 @@ with tabs[0]:
             st.session_state["saved_interactive_pdf"] = None
             st.session_state["editor_page_num"] = 1
             st.session_state["last_processed_overlay_ts"] = None
+            st.session_state["aviso_censura"] = None
 
         pdf_bytes = st.session_state.get("current_editing_pdf", edit_uploaded.getvalue())
 
@@ -183,60 +206,69 @@ with tabs[0]:
             key="pdf_editor_mode_radio"
         )
 
+        guardar_vista_word()
+
         if edit_mode.startswith("📝 2."):
             st.subheader("📝 Modo Procesador de Texto (Estilo Microsoft Word)")
             st.caption("Edita, elimina y reescribe libremente el texto del PDF en línea como si estuvieras en Word. Corrige errores tipográficos, modifica cláusulas o cambia redacción con asistencia de Gemini 3.8 Flash.")
 
-            # Extraer estructura del documento si es la primera vez o cambió de archivo
-            if "word_editor_data" not in st.session_state or st.session_state.get("word_editor_sig") != file_sig:
-                st.session_state["word_editor_sig"] = file_sig
-                st.session_state["word_editor_data"] = extract_pdf_to_document_data(pdf_bytes)
-                st.session_state["word_editor_text"] = st.session_state["word_editor_data"]["full_text"]
+            # Se vuelve a extraer si cambió el PDF, incluidas las ediciones del Modo 1:
+            # así un texto censurado allá no reaparece aquí.
+            word_sig = hashlib.sha256(pdf_bytes).hexdigest()
+            if st.session_state.get("word_editor_sig") != word_sig:
+                doc_data = extract_pdf_to_document_data(pdf_bytes)
+                st.session_state["word_editor_sig"] = word_sig
+                st.session_state["word_original"] = [p["text"] for p in doc_data["pages"]]
+                st.session_state["word_doc"] = PagedText(st.session_state["word_original"])
+                st.session_state["word_view"] = None
+                st.session_state.pop("word_page_sel", None)
 
-            doc_data = st.session_state["word_editor_data"]
+            word_doc = st.session_state["word_doc"]
 
-            # Selector de sección o página para referencia
-            page_options = ["📄 Todo el Documento Completo"] + [f"Página {p['page_num']}" for p in doc_data["pages"]]
-            selected_view = st.selectbox("Sección para cargar en el editor:", page_options, key="word_page_sel")
-            if selected_view != "📄 Todo el Documento Completo":
-                p_num = int(selected_view.split(" ")[1])
-                st.info(f"💡 Mostrando texto de la **Página {p_num}**. Puedes editarlo directamente abajo.")
-                current_edit_val = doc_data["pages"][p_num - 1]["text"]
-            else:
-                current_edit_val = st.session_state.get("word_editor_text", doc_data["full_text"])
+            # Vista 0 = documento completo; vista N = página N
+            word_vista = st.selectbox(
+                "Sección para cargar en el editor:",
+                range(len(st.session_state["word_original"]) + 1),
+                format_func=lambda n: f"Página {n}" if n else "📄 Todo el Documento Completo",
+                key="word_page_sel"
+            )
+            if word_vista:
+                st.info(f"💡 Editando solo la **Página {word_vista}**. La exportación incluye siempre el documento completo.")
+
+            if st.session_state.get("word_view") != word_vista or "word_editor_textarea" not in st.session_state:
+                texto_vista = word_doc.page(word_vista - 1) if word_vista else word_doc.full_text
+                st.session_state["word_editor_textarea"] = texto_vista
+                st.session_state["word_loaded"] = texto_vista
+                st.session_state["word_view"] = word_vista
+            texto_actual = st.session_state["word_editor_textarea"]
 
             # Barra de herramientas de formato rápido
             fmt_c1, fmt_c2, fmt_c3, fmt_c4, fmt_c5 = st.columns(5)
             with fmt_c1:
                 if st.button("➕ Título H1", use_container_width=True, help="Insertar título principal"):
-                    st.session_state["word_editor_text"] = "# TÍTULO PRINCIPAL\n\n" + st.session_state.get("word_editor_text", "")
-                    st.rerun()
+                    reemplazar_vista_word(word_vista, "# TÍTULO PRINCIPAL\n\n" + texto_actual)
             with fmt_c2:
                 if st.button("➕ Subtítulo H2", use_container_width=True, help="Insertar subtítulo"):
-                    st.session_state["word_editor_text"] = "## Subtítulo de Sección\n\n" + st.session_state.get("word_editor_text", "")
-                    st.rerun()
+                    reemplazar_vista_word(word_vista, "## Subtítulo de Sección\n\n" + texto_actual)
             with fmt_c3:
                 if st.button("➕ Viñeta", use_container_width=True, help="Insertar viñeta"):
-                    st.session_state["word_editor_text"] = "- Punto importante a destacar\n" + st.session_state.get("word_editor_text", "")
-                    st.rerun()
+                    reemplazar_vista_word(word_vista, "- Punto importante a destacar\n" + texto_actual)
             with fmt_c4:
                 if st.button("➕ Cláusula / Nota", use_container_width=True, help="Insertar recuadro formal"):
-                    st.session_state["word_editor_text"] = "> NOTA TÉCNICA: Modificación aprobada conforme a especificaciones.\n\n" + st.session_state.get("word_editor_text", "")
-                    st.rerun()
+                    reemplazar_vista_word(word_vista, "> NOTA TÉCNICA: Modificación aprobada conforme a especificaciones.\n\n" + texto_actual)
             with fmt_c5:
-                if st.button("🔄 Restaurar Texto", use_container_width=True, help="Restaurar el texto original extraído del PDF"):
-                    st.session_state["word_editor_text"] = doc_data["full_text"]
+                if st.button("🔄 Restaurar Texto", use_container_width=True, help="Restaurar todo el texto original extraído del PDF"):
+                    st.session_state["word_doc"] = PagedText(st.session_state["word_original"])
+                    st.session_state["word_view"] = None
                     st.toast("Texto restaurado al contenido original del PDF", icon="🔄")
                     st.rerun()
 
             # Área de edición de texto enriquecida
             edited_text = st.text_area(
                 "Contenido del Documento (Edita, elimina o agrega texto como en Word):",
-                value=st.session_state.get("word_editor_text", current_edit_val),
                 height=450,
                 key="word_editor_textarea"
             )
-            st.session_state["word_editor_text"] = edited_text
 
             # Estadísticas en vivo
             w_count = len(edited_text.split())
@@ -252,9 +284,8 @@ with tabs[0]:
                         with st.spinner("Gemini 3.8 Flash corrigiendo gramática y ortografía..."):
                             try:
                                 corrected = gemini_ai_word_assistant(edited_text, action="grammar")
-                                st.session_state["word_editor_text"] = corrected
                                 st.toast("¡Texto corregido con Gemini 3.8 Flash!", icon="🪄")
-                                st.rerun()
+                                reemplazar_vista_word(word_vista, corrected)
                             except Exception as ex:
                                 st.error(f"Error con Gemini API: {ex}")
                 with ai_c2:
@@ -262,9 +293,8 @@ with tabs[0]:
                         with st.spinner("Gemini 3.8 Flash elevando a redacción formal..."):
                             try:
                                 formal_t = gemini_ai_word_assistant(edited_text, action="formal")
-                                st.session_state["word_editor_text"] = formal_t
                                 st.toast("¡Redacción formal aplicada!", icon="👔")
-                                st.rerun()
+                                reemplazar_vista_word(word_vista, formal_t)
                             except Exception as ex:
                                 st.error(f"Error con Gemini API: {ex}")
                 with ai_c3:
@@ -272,9 +302,8 @@ with tabs[0]:
                         with st.spinner("Gemini 3.8 Flash traduciendo al inglés..."):
                             try:
                                 en_t = gemini_ai_word_assistant(edited_text, action="translate_en")
-                                st.session_state["word_editor_text"] = en_t
                                 st.toast("¡Documento traducido a inglés!", icon="🌐")
-                                st.rerun()
+                                reemplazar_vista_word(word_vista, en_t)
                             except Exception as ex:
                                 st.error(f"Error con Gemini API: {ex}")
                 with ai_c4:
@@ -297,18 +326,18 @@ with tabs[0]:
                         with st.spinner("Gemini 3.8 Flash redactando..."):
                             try:
                                 res_inst = gemini_ai_word_assistant(edited_text, action="custom", custom_instruction=ai_inst)
-                                st.session_state["word_editor_text"] = res_inst
                                 st.toast("¡Documento actualizado con Gemini 3.8 Flash!", icon="✨")
-                                st.rerun()
+                                reemplazar_vista_word(word_vista, res_inst)
                             except Exception as ex:
                                 st.error(f"Error con Gemini API: {ex}")
 
             # Exportación con 1 Clic
             st.markdown("---")
             st.markdown("##### 📥 Exportar Documento Editado:")
+            word_html = text_to_html(word_doc.full_text)
             down_c1, down_c2 = st.columns(2)
             with down_c1:
-                docx_bytes = compile_html_to_docx(edited_text, doc_title=Path(edit_uploaded.name).stem)
+                docx_bytes = compile_html_to_docx(word_html, doc_title=Path(edit_uploaded.name).stem)
                 st.download_button(
                     label="📄 Descargar como Word Editable (.docx)",
                     data=docx_bytes,
@@ -319,7 +348,7 @@ with tabs[0]:
                     help="Descarga el documento con formato nativo de Microsoft Word para abrirlo en Word o Google Docs"
                 )
             with down_c2:
-                pdf_compiled_bytes = compile_html_to_pdf(edited_text, doc_title=Path(edit_uploaded.name).stem)
+                pdf_compiled_bytes = compile_html_to_pdf(word_html, doc_title=Path(edit_uploaded.name).stem)
                 st.download_button(
                     label="📥 Descargar como PDF Listo (.pdf)",
                     data=pdf_compiled_bytes,
@@ -373,6 +402,7 @@ with tabs[0]:
                 if st.button("🔄 Revertir todo", help="Descartar todas las modificaciones y volver al PDF original", use_container_width=True):
                     st.session_state["current_editing_pdf"] = edit_uploaded.getvalue()
                     st.session_state["saved_interactive_pdf"] = None
+                    st.session_state["aviso_censura"] = None
                     st.session_state["last_processed_overlay_ts"] = None
                     st.rerun()
     
@@ -457,16 +487,27 @@ with tabs[0]:
                         overlay_bytes = base64.b64decode(overlay_data)
                         doc_edit = fitz.open(stream=pdf_bytes, filetype="pdf")
                         p_edit = doc_edit[current_page]
+                        zonas_censura = editor_output.get("redactions") or []
+                        quedan_trazos = apply_editor_redactions(p_edit, zonas_censura)
                         apply_editor_overlay_to_page(p_edit, overlay_bytes)
                         saved_pdf = doc_edit.tobytes(deflate=True, garbage=3)
                         doc_edit.close()
                         st.session_state["current_editing_pdf"] = saved_pdf
                         st.session_state["saved_interactive_pdf"] = saved_pdf
+                        if quedan_trazos:
+                            st.session_state["aviso_censura"] = current_page + 1
                         st.toast("✅ ¡Figuras guardadas correctamente en la página actual!", icon="💾")
                         st.rerun()
                     except Exception as ex:
                         st.error(f"Error procesando figuras: {ex}")
     
+            if st.session_state.get("aviso_censura"):
+                st.warning(
+                    f"⚠️ **Revisa la censura de la página {st.session_state['aviso_censura']}:** el texto y las imágenes se eliminaron, "
+                    "pero debajo quedaron líneas de dibujo (por ejemplo, letras de un plano CAD) que aún se podrían recuperar. "
+                    "Si es información sensible, convierte la página a imagen antes de compartirla."
+                )
+
             # Botón y estado de descarga
             if st.session_state.get("saved_interactive_pdf"):
                 st.success("🎉 ¡Documento PDF con figuras y modificaciones guardadas con éxito!")
@@ -484,6 +525,7 @@ with tabs[0]:
                     if st.button("🗑️ Descartar Cambios", use_container_width=True):
                         st.session_state["current_editing_pdf"] = edit_uploaded.getvalue()
                         st.session_state["saved_interactive_pdf"] = None
+                        st.session_state["aviso_censura"] = None
                         st.rerun()
     
             # Asistente Inteligente Gemini 3.8 Flash para esta página
@@ -593,7 +635,7 @@ with tabs[1]:
                     cad_opts = {
                         "space_mode": "all_layouts" if "Todos" in sc else ("model" if "Modelo" in sc else "layout"),
                         "color_mode": "monochrome" if "Monocromático" in colr else "color",
-                        "lineweight_scale": 0.25 if "0.25" in lw else (1.5 if "1.5" in lw else 0.5),
+                        "lineweight_scale": float(lw.split("(")[1].split("x")[0]),
                         "paper_size": "Auto" if "Auto" in ps else ps.split()[0],
                         "orientation": "portrait" if ori == "Vertical" else "landscape"
                     }
@@ -651,6 +693,26 @@ with tabs[1]:
                             dxf_to_pdf(in_p, out_p, **cad_opts)
                             mimetype = "application/pdf"
                             out_name = f"{in_p.stem}.pdf"
+                        elif fext == ".dwg" and "DXF" in target_fmt:
+                            out_p = tmpp / f"{in_p.stem}.dxf"
+                            dwg_to_dxf(in_p, out_p)
+                            mimetype = "image/vnd.dxf"
+                            out_name = out_p.name
+                        elif fext == ".dxf" and "DWG" in target_fmt:
+                            out_p = tmpp / f"{in_p.stem}.dwg"
+                            avisos = []
+                            dxf_to_dwg(in_p, out_p, progress_callback=avisos.append)
+                            for aviso in avisos:
+                                if aviso.startswith("Advertencia"):
+                                    st.warning(f"⚠️ {aviso}")
+                            mimetype = "image/vnd.dwg"
+                            out_name = out_p.name
+                        elif fext == ".dxf":
+                            fmt = "png" if "PNG" in target_fmt else "jpg"
+                            out_p = tmpp / f"{in_p.stem}.{fmt}"
+                            dxf_to_image(in_p, out_p, img_format=fmt)
+                            mimetype = "image/png" if fmt == "png" else "image/jpeg"
+                            out_name = out_p.name
                         elif fext in [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"] and "PDF" in target_fmt:
                             out_p = tmpp / f"{in_p.stem}.pdf"
                             images_to_pdf([in_p], out_p)
@@ -712,17 +774,22 @@ with tabs[2]:
             if st.button("🚀 Unir PDFs Ahora", type="primary"):
                 with tempfile.TemporaryDirectory() as td:
                     paths = []
-                    for mf in multi_files:
-                        p = Path(td) / mf.name
+                    for i, mf in enumerate(multi_files):
+                        # Una subcarpeta por archivo: dos PDF con el mismo nombre no se pisan
+                        p = Path(td) / f"{i:03d}" / mf.name
+                        p.parent.mkdir()
                         with open(p, "wb") as f:
                             f.write(mf.getbuffer())
                         paths.append(p)
                     out_merged = Path(td) / "documento_unido.pdf"
-                    merge_pdfs(paths, out_merged)
-                    with open(out_merged, "rb") as rf:
-                        data_m = rf.read()
-                    st.success("🎉 ¡PDFs unidos exitosamente!")
-                    st.download_button("📥 Descargar PDF Combinado", data=data_m, file_name="documentos_unidos.pdf", mime="application/pdf")
+                    try:
+                        merge_pdfs(paths, out_merged)
+                        with open(out_merged, "rb") as rf:
+                            data_m = rf.read()
+                        st.success("🎉 ¡PDFs unidos exitosamente!")
+                        st.download_button("📥 Descargar PDF Combinado", data=data_m, file_name="documentos_unidos.pdf", mime="application/pdf")
+                    except Exception as err:
+                        st.error(f"❌ No se pudieron unir: {err}. Si alguno tiene contraseña, desbloquéalo primero en la pestaña 4.")
 
     # 2. DIVIDIR PDF
     elif "Dividir" in tool_mode:

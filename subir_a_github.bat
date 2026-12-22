@@ -23,7 +23,10 @@ echo [1/3] Preparando archivos...
 git add .
 
 echo [2/3] Verificando commits locales...
-git commit -m "Nuevas funciones: Editor de figuras en PDF (flechas, circulos), suite completa iLovePDF y Gemini 3.8 Flash" >nul 2>&1
+set "MENSAJE="
+set /p "MENSAJE=Describe el cambio (ENTER para usar un texto generico): "
+if not defined MENSAJE set "MENSAJE=Actualizacion del convertidor"
+git commit -m "!MENSAJE!"
 
 echo [3/3] Subiendo a GitHub (rama main)...
 echo.
@@ -31,7 +34,20 @@ echo * NOTA: Si se abre una ventana en el navegador, autoriza el acceso a GitHub
 echo.
 
 git branch -M main
-git push -u origin main --force
+
+:: Traer primero lo que haya en GitHub, para no borrar cambios que no estan en este PC
+git fetch origin main
+if %ERRORLEVEL% NEQ 0 goto :error
+git rebase origin/main
+if %ERRORLEVEL% NEQ 0 (
+    git rebase --abort >nul 2>&1
+    echo.
+    echo [ERROR] GitHub tiene cambios que chocan con los de este PC.
+    echo No se subio ni se borro nada. Hay que resolver el conflicto antes de subir.
+    goto :fin
+)
+
+git push -u origin main
 
 if %ERRORLEVEL% EQU 0 (
     echo.
@@ -40,10 +56,14 @@ if %ERRORLEVEL% EQU 0 (
     echo   Streamlit Cloud se actualizara en 1 o 2 minutos en:
     echo   https://convertidor-archivos-wcwowx7ldqebacrjnjbqb4.streamlit.app/
     echo =========================================================
-) else (
-    echo.
-    echo [ERROR] No se pudo completar la subida. Verifica tu conexion o credenciales.
+    goto :fin
 )
+
+:error
+echo.
+echo [ERROR] No se pudo completar la subida. Verifica tu conexion o credenciales.
+
+:fin
 
 echo.
 pause

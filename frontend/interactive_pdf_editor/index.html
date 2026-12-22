@@ -573,6 +573,9 @@
           }
         });
       }
+    } else if (active.isRedaction) {
+      // La censura siempre es negra y opaca: no se le aplican estilos
+      return;
     } else if (active.type === "i-text" || active.type === "text") {
       active.set({
         fill: color,
@@ -604,7 +607,7 @@
   function saveHistoryState() {
     if (isHistoryProcessing || !canvas) return;
     // Serializar solo objetos propios (excluyendo fondo)
-    const jsonStr = JSON.stringify(canvas.toDatalessJSON(['selectable', 'evented']));
+    const jsonStr = JSON.stringify(canvas.toDatalessJSON(['selectable', 'evented', 'isRedaction']));
     if (historyIndex < historyStack.length - 1) {
       historyStack = historyStack.slice(0, historyIndex + 1);
     }
@@ -871,6 +874,7 @@
       fill: '#000000',
       strokeWidth: 1,
       opacity: 1.0,
+      isRedaction: true,
       cornerColor: '#ff4b4b',
       cornerSize: 10,
       transparentCorners: false
@@ -1159,11 +1163,18 @@
         top: active.top + 25,
         evented: true
       });
-      canvas.add(cloned);
+      if (cloned.type === "activeSelection") {
+        // Selección múltiple: cada figura se agrega por separado al lienzo
+        cloned.canvas = canvas;
+        cloned.forEachObject(o => canvas.add(o));
+        cloned.setCoords();
+      } else {
+        canvas.add(cloned);
+      }
       canvas.setActiveObject(cloned);
       canvas.renderAll();
       saveHistoryState();
-    });
+    }, ['isRedaction']);
   };
 
   document.getElementById("btn-bring-front").onclick = () => {
@@ -1246,6 +1257,15 @@
       // 1. Deseleccionar cualquier figura activa
       canvas.discardActiveObject();
 
+      // Zonas de censura en puntos del PDF: el servidor elimina el contenido que hay debajo
+      const ptX = pdfPageWidth / canvas.getWidth();
+      const ptY = pdfPageHeight / canvas.getHeight();
+      const aplanar = lista => lista.flatMap(o => o.getObjects ? aplanar(o.getObjects()) : [o]);
+      const redactions = aplanar(canvas.getObjects()).filter(o => o.isRedaction).map(o => {
+        const b = o.getBoundingRect(true, true);
+        return { x: b.left * ptX, y: b.top * ptY, w: b.width * ptX, h: b.height * ptY };
+      });
+
       // 2. Ocultar fondo temporalmente para exportar únicamente las figuras
       const bg = canvas.backgroundImage;
       canvas.backgroundImage = null;
@@ -1271,6 +1291,7 @@
       sendToStreamlit({
         status: "success",
         overlay_png: overlayDataUrl,
+        redactions: redactions,
         page_index: pageIndex,
         timestamp: Date.now()
       });

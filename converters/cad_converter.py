@@ -1,10 +1,15 @@
+import io
 import os
 import shutil
 import subprocess
+import tempfile
+from collections import Counter
 from pathlib import Path
 import pymupdf
+from PIL import Image
 from converters.dwg_setup import (
     get_dwg2dxf_path,
+    get_dxf2dwg_path,
     ensure_libredwg,
     get_linux_env,
     BIN_DIR
@@ -21,13 +26,8 @@ PAPER_SIZES = {
     "Auto": (420, 297)
 }
 
-def get_dxf2dwg_path():
-    if os.name != 'nt':
-        return shutil.which("dxf2dwg")
-    p = BIN_DIR / "dxf2dwg.exe"
-    if p.is_file():
-        return str(p)
-    return shutil.which("dxf2dwg.exe") or shutil.which("dxf2dwg")
+class LibreDWGNoDisponible(RuntimeError):
+    """La herramienta de LibreDWG necesaria no existe ni se pudo instalar en este equipo."""
 
 _FONTS_SCANNED = False
 
@@ -187,6 +187,11 @@ def _get_page_for_layout(lay, paper_size="Auto", orientation="landscape"):
     else:
         return layout.Page(max(w, h), min(w, h))
 
+def _tiene_contenido(lay):
+    """Una lámina solo con su ventana principal (o sin nada) está en blanco."""
+    tipos = [e.dxftype() for e in lay]
+    return any(t != "VIEWPORT" for t in tipos) or len(tipos) > 1
+
 def _get_target_layouts(doc, space_mode="all_layouts", specific_layout=None, progress_callback=None):
     """
     Determina la lista completa de layouts a procesar, respetando el orden de pestañas de AutoCAD.
@@ -209,12 +214,12 @@ def _get_target_layouts(doc, space_mode="all_layouts", specific_layout=None, pro
                 return [lay]
 
     if space_mode == "all_layouts":
-        if len(paper_layouts) > 0:
+        if any(_tiene_contenido(lay) for lay in paper_layouts):
             if progress_callback:
                 progress_callback(f"Se exportarán {len(paper_layouts)} láminas: {', '.join([l.name for l in paper_layouts[:4]])}{'...' if len(paper_layouts) > 4 else ''}")
             return paper_layouts
         if progress_callback:
-            progress_callback("No se detectaron láminas de presentación; exportando Espacio Modelo...")
+            progress_callback("No hay láminas de presentación con contenido; exportando Espacio Modelo...")
         return [doc.modelspace()]
 
     # space_mode == "layout" (primera lámina)
@@ -237,7 +242,7 @@ def dxf_to_pdf(
     progress_callback=None
 ):
     from ezdxf.addons.drawing import Frontend, RenderContext
-    from ezdxf.addons.drawing.config import Configuration, ColorPolicy
+    from ezdxf.addons.drawing.config import Configuration, ColorPolicy, BackgroundPolicy
     from ezdxf.addons.drawing.pymupdf import PyMuPdfBackend
 
     dxf_path = Path(dxf_path)
@@ -256,6 +261,7 @@ def dxf_to_pdf(
     c_policy = ColorPolicy.BLACK if color_mode == "monochrome" else ColorPolicy.COLOR
     cfg = Configuration(
         color_policy=c_policy,
+        background_policy=BackgroundPolicy.WHITE,  # el Espacio Modelo trae fondo oscuro por defecto
         lineweight_scaling=float(lineweight_scale),
         min_lineweight=0.01 if float(lineweight_scale) <= 0.5 else 0.05
     )
@@ -386,7 +392,7 @@ def dwg_to_dxf(dwg_path, output_dxf_path=None, progress_callback=None):
     ensure_libredwg(progress_callback)
     exe = get_dwg2dxf_path()
     if not exe:
-        raise RuntimeError("No se encontro el conversor dwg2dxf para procesar el archivo DWG.")
+        raise LibreDWGNoDisponible("No se encontro el conversor dwg2dxf para procesar el archivo DWG.")
     if progress_callback:
         progress_callback(f"Extrayendo entidades DWG -> DXF ({dwg_path.name})...")
     
@@ -462,32 +468,98 @@ def dwg_to_pdf(
             try: temp_dxf.unlink()
             except: pass
 
+def _tipos_de_entidad(doc):
+    """Cuenta las entidades por tipo en todo el plano (sin ventanas graficas ni vertices sueltos)."""
+    return Counter(e.dxftype() for lay in doc.layouts for e in lay
+                   if e.dxftype() not in ("VIEWPORT", "VERTEX", "SEQEND"))
+
+def _escribir_dwg(exe, doc, output_dwg_path):
+    """
+    Guarda el documento como DXF R2000, lo convierte a DWG y relee el resultado.
+    Retorna las entidades que realmente quedaron en el DWG: LibreDWG puede generar
+    un archivo vacio sin informar ningun error.
+    """
+    if output_dwg_path.exists():
+        output_dwg_path.unlink()
+    with tempfile.TemporaryDirectory() as tmp:
+        dxf_r2000 = Path(tmp) / "r2000.dxf"
+        try:
+            doc.dxfversion = "R2000"
+            doc.saveas(str(dxf_r2000))
+            subprocess.run(
+                [exe, "-y", "-o", str(output_dwg_path), str(dxf_r2000)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=get_linux_env(), timeout=90,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+            )
+            if not output_dwg_path.exists():
+                return Counter()
+            releido = dwg_to_dxf(output_dwg_path, Path(tmp) / "releido.dxf")
+            return _tipos_de_entidad(load_dxf_document(releido))
+        except Exception:
+            return Counter()
+
 def dxf_to_dwg(dxf_path, output_dwg_path=None, progress_callback=None):
+    """
+    Convierte DXF a DWG (formato AutoCAD 2000) comprobando el resultado.
+    1. Intenta el plano completo, con laminas.
+    2. Si LibreDWG pierde contenido, traspasa el Espacio Modelo a un documento limpio,
+       con las cotas convertidas en lineas y texto.
+    Si algo no se pudo conservar, lo informa con un mensaje que empieza con "Advertencia".
+    """
+    from ezdxf.addons import Importer
+    import ezdxf
+
     dxf_path = Path(dxf_path)
     if not output_dwg_path:
         output_dwg_path = dxf_path.with_suffix(".dwg")
     else:
         output_dwg_path = Path(output_dwg_path)
     output_dwg_path.parent.mkdir(parents=True, exist_ok=True)
-    ensure_libredwg(progress_callback)
+    ensure_libredwg(progress_callback, get_dxf2dwg_path)
     exe = get_dxf2dwg_path()
-    if not exe:
-        raise RuntimeError("No se encontro dxf2dwg en bin/.")
+    if not exe or not get_dwg2dxf_path():
+        raise LibreDWGNoDisponible("La conversion a DWG no esta disponible en este servidor (falta LibreDWG). El DXF original se puede abrir directamente en AutoCAD.")
     if progress_callback:
         progress_callback(f"Convirtiendo DXF -> DWG ({dxf_path.name})...")
-    cmd = [exe, "-y", "-o", str(output_dwg_path), str(dxf_path)]
-    subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                   env=get_linux_env(),
-                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-    if not output_dwg_path.exists():
-        raise RuntimeError("Error al generar DWG.")
+
+    doc = load_dxf_document(dxf_path)
+    esperadas = _tipos_de_entidad(doc)
+    faltan = esperadas - _escribir_dwg(exe, doc, output_dwg_path)
+    nota = ""
+
+    if faltan:
+        doc = load_dxf_document(dxf_path)
+        for cota in list(doc.modelspace().query("DIMENSION ARC_DIMENSION")):
+            try:
+                cota.explode()
+                nota = " Las cotas quedaron como lineas y texto."
+            except Exception:
+                pass
+        limpio = ezdxf.new("R2000")
+        importador = Importer(doc, limpio)
+        importador.import_modelspace()
+        importador.finalize()
+        esperadas = _tipos_de_entidad(doc)
+        conservadas = _escribir_dwg(exe, limpio, output_dwg_path)
+        faltan = esperadas - conservadas
+        if not (esperadas & conservadas):
+            if output_dwg_path.exists():
+                output_dwg_path.unlink()
+            raise RuntimeError(f"No se pudo generar un DWG con contenido a partir de {dxf_path.name}. El DXF original se puede abrir directamente en AutoCAD.")
+
     if progress_callback:
+        if faltan:
+            detalle = ", ".join(f"{n} {tipo}" for tipo, n in faltan.most_common())
+            progress_callback(f"Advertencia: no se pudieron traspasar al DWG: {detalle}.{nota} Revisalo antes de usarlo.")
+        elif nota:
+            progress_callback(f"Advertencia:{nota}")
         progress_callback(f"DWG creado: {output_dwg_path.name}")
     return str(output_dwg_path)
 
 def dxf_to_image(dxf_path, output_img_path=None, img_format="png", dpi=300, progress_callback=None):
     from ezdxf.addons.drawing import Frontend, RenderContext
-    from ezdxf.addons.drawing.config import Configuration, ColorPolicy
+    from ezdxf.addons.drawing.config import Configuration, ColorPolicy, BackgroundPolicy
     from ezdxf.addons.drawing.pymupdf import PyMuPdfBackend
 
     dxf_path = Path(dxf_path)
@@ -497,15 +569,20 @@ def dxf_to_image(dxf_path, output_img_path=None, img_format="png", dpi=300, prog
         output_img_path = Path(output_img_path)
 
     doc = load_dxf_document(dxf_path)
-    page = _get_page("A3", "landscape")
+    from ezdxf.addons.drawing import layout
+    page = layout.Page(*PAPER_SIZES["A3"])
     ctx = RenderContext(doc)
-    cfg = Configuration(color_policy=ColorPolicy.BLACK, lineweight_scaling=0.5)
+    cfg = Configuration(color_policy=ColorPolicy.BLACK, background_policy=BackgroundPolicy.WHITE, lineweight_scaling=0.5)
     backend = PyMuPdfBackend()
     frontend = Frontend(ctx, backend, config=cfg)
     frontend.draw_layout(doc.modelspace(), finalize=True)
-    img_bytes = backend.get_pixmap_bytes(page, fmt=img_format, dpi=dpi)
-    with open(str(output_img_path), "wb") as f:
-        f.write(img_bytes)
+    # El motor de dibujo solo entrega PNG; para JPG se convierte con Pillow
+    png = backend.get_pixmap_bytes(page, fmt="png", dpi=dpi)
+    if img_format.lower() in ("jpg", "jpeg"):
+        with Image.open(io.BytesIO(png)) as img:
+            img.convert("RGB").save(str(output_img_path), "JPEG", quality=92)
+    else:
+        output_img_path.write_bytes(png)
     if progress_callback:
         progress_callback(f"Imagen CAD exportada: {output_img_path.name}")
     return str(output_img_path)

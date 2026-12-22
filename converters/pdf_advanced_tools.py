@@ -1,6 +1,7 @@
 import os
 import io
 import math
+import shutil
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Union
 import pymupdf as fitz
@@ -147,6 +148,14 @@ def rotate_pages(
     doc.close()
     return str(output_path)
 
+# Imágenes sobre dpi_threshold se bajan a dpi_target y se recomprimen en JPEG.
+# "low" no toca las imágenes (sin pérdida).
+COMPRESSION_LEVELS = {
+    "low": None,
+    "recommended": {"dpi_threshold": 160, "dpi_target": 150, "quality": 75},
+    "extreme": {"dpi_threshold": 105, "dpi_target": 96, "quality": 50},
+}
+
 def compress_pdf(
     pdf_path: Union[str, Path], 
     output_path: Union[str, Path], 
@@ -161,50 +170,21 @@ def compress_pdf(
     output_path = Path(output_path)
     orig_size = pdf_path.stat().st_size
 
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
     doc = fitz.open(str(pdf_path))
-
-    # Parámetros según el nivel de compresión
-    if level == "extreme":
-        # Compresión Extrema: remuestreo de imágenes a menor resolución y calidad JPEG + garbage collecion total
-        for page in doc:
-            for img in page.get_images():
-                xref = img[0]
-                base_img = doc.extract_image(xref)
-                if base_img and "image" in base_img:
-                    try:
-                        pil_img = Image.open(io.BytesIO(base_img["image"]))
-                        if pil_img.mode not in ["RGB", "L"]:
-                            pil_img = pil_img.convert("RGB")
-                        # Reducir resolución a máximo 1200px de lado mayor
-                        max_side = max(pil_img.size)
-                        if max_side > 1200:
-                            ratio = 1200.0 / max_side
-                            new_size = (int(pil_img.size[0] * ratio), int(pil_img.size[1] * ratio))
-                            pil_img = pil_img.resize(new_size, Image.Resampling.LANCZOS)
-                        
-                        out_io = io.BytesIO()
-                        pil_img.save(out_io, format="JPEG", quality=60, optimize=True)
-                        # Reemplazar flujo de imagen en el PDF
-                        doc.update_stream(xref, out_io.getvalue())
-                    except Exception:
-                        pass
-        doc.save(
-            str(output_path),
-            garbage=4,
-            deflate=True,
-            deflate_images=True,
-            clean=True
-        )
-    elif level == "low":
-        # Compresión baja: lossless, máxima fidelidad visual
-        doc.save(str(output_path), garbage=3, deflate=True)
-    else:
-        # Recomendada: compresión óptima sin pérdida visible
-        doc.save(str(output_path), garbage=4, deflate=True, clean=True)
-
+    ajustes = COMPRESSION_LEVELS.get(level, COMPRESSION_LEVELS["recommended"])
+    if ajustes:
+        # Los escaneos en blanco y negro puro (1 bit) se dejan intactos: ya son livianos
+        # y bajarles la resolución los vuelve ilegibles.
+        doc.rewrite_images(bitonal=False, **ajustes)
+    doc.save(str(output_path), garbage=4, deflate=True, use_objstms=1)
     doc.close()
-    comp_size = output_path.stat().st_size
-    return (str(output_path), orig_size, comp_size)
+
+    # Nunca entregar un archivo más pesado que el original
+    if output_path.stat().st_size >= orig_size:
+        shutil.copyfile(pdf_path, output_path)
+    return (str(output_path), orig_size, output_path.stat().st_size)
 
 def protect_pdf(
     pdf_path: Union[str, Path], 
@@ -248,7 +228,7 @@ def unlock_pdf(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     # Guardar sin encriptación
-    doc.save(str(output_path), encryption=fitz.PDF_ENCRYPT_KEEP, deflate=True)
+    doc.save(str(output_path), encryption=fitz.PDF_ENCRYPT_NONE, deflate=True)
     doc.close()
     return str(output_path)
 

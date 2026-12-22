@@ -1,14 +1,116 @@
 import os
 import io
 import re
+from html import escape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 import pymupdf as fitz
 import docx
-from docx.shared import Pt, Inches, RGBColor
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.shared import Pt, Inches
 from google import genai
 from converters.gemini_pdf_assistant import get_gemini_client
+
+class PagedText:
+    """
+    Texto editable por página o completo, sin perder cambios al pasar de una vista a otra.
+    Al editar el documento completo, cada línea sin cambios conserva su página; las líneas
+    nuevas quedan en la página donde se escribieron.
+    """
+
+    def __init__(self, pages: List[str]):
+        self._pages = list(pages) or [""]
+
+    def page(self, i: int) -> str:
+        return self._pages[i]
+
+    def set_page(self, i: int, text: str):
+        self._pages[i] = text.strip("\n")
+
+    @property
+    def full_text(self) -> str:
+        return "\n\n".join(p for p in self._pages if p)
+
+    @full_text.setter
+    def full_text(self, text: str):
+        lineas, duenos = [], []
+        for i, pagina in enumerate(self._pages):
+            if not pagina:
+                continue
+            if lineas:
+                lineas.append("")
+                duenos.append(duenos[-1])
+            nuevas = pagina.split("\n")
+            lineas += nuevas
+            duenos += [i] * len(nuevas)
+        if not lineas:
+            lineas, duenos = [""], [0]
+
+        nuevo = text.strip("\n").split("\n")
+        tope = min(len(lineas), len(nuevo))
+        ini = 0
+        while ini < tope and lineas[ini] == nuevo[ini]:
+            ini += 1
+        fin = 0
+        while fin < tope - ini and lineas[-1 - fin] == nuevo[-1 - fin]:
+            fin += 1
+
+        # Tramo modificado: se reparte proporcionalmente entre las páginas que ocupaba
+        medio = duenos[ini:len(duenos) - fin] or [duenos[max(ini - 1, 0)]]
+        cuantas = len(nuevo) - ini - fin
+        asignadas = (duenos[:ini]
+                     + [medio[k * len(medio) // cuantas] for k in range(cuantas)]
+                     + duenos[len(duenos) - fin:])
+        paginas = [[] for _ in self._pages]
+        for linea, i in zip(nuevo, asignadas):
+            paginas[i].append(linea)
+        self._pages = ["\n".join(p).strip("\n") for p in paginas]
+
+def _formato_en_linea(texto: str) -> str:
+    """Escapa el texto y aplica **negrita** y *cursiva*."""
+    t = escape(texto, quote=False)
+    t = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<b>\1</b>", t)
+    return re.sub(r"(?<![\w*])\*(?=[^\s*])([^*]+?)(?<=\S)\*(?![\w*])", r"<i>\1</i>", t)
+
+def text_to_html(text: str) -> str:
+    """
+    Convierte el texto del editor (cada línea es un párrafo) a HTML, reconociendo el formato
+    que insertan los botones y Gemini: # títulos, - viñetas, > notas, | tablas |, **negrita**.
+    Las listas numeradas se dejan tal cual para no alterar la numeración de cláusulas.
+    """
+    partes = []
+    lineas = [l.strip() for l in text.splitlines()]
+    i = 0
+    while i < len(lineas):
+        l = lineas[i]
+        if not l:
+            i += 1
+        elif len(l) > 2 and l.startswith("|") and l.endswith("|"):
+            filas = []
+            while i < len(lineas) and lineas[i].startswith("|") and lineas[i].endswith("|"):
+                celdas = [c.strip() for c in lineas[i].strip("|").split("|")]
+                if not all(re.fullmatch(r":?-+:?", c) for c in celdas):
+                    filas.append("<tr>" + "".join(f"<td>{_formato_en_linea(c)}</td>" for c in celdas) + "</tr>")
+                i += 1
+            partes.append("<table>" + "".join(filas) + "</table>")
+        elif re.match(r"[-*•]\s+\S", l):
+            items = []
+            while i < len(lineas) and re.match(r"[-*•]\s+\S", lineas[i]):
+                items.append("<li>" + _formato_en_linea(re.sub(r"^[-*•]\s+", "", lineas[i])) + "</li>")
+                i += 1
+            partes.append("<ul>" + "".join(items) + "</ul>")
+        else:
+            titulo = re.match(r"(#{1,6})\s+(.+)", l)
+            nota = re.match(r">\s*([^\d\s=].*)", l)  # "> 5 UF" es una comparación, no una nota
+            if titulo:
+                n = min(len(titulo.group(1)), 3)
+                partes.append(f"<h{n}>{_formato_en_linea(titulo.group(2))}</h{n}>")
+            elif nota:
+                partes.append(f"<blockquote>{_formato_en_linea(nota.group(1))}</blockquote>")
+            else:
+                partes.append(f"<p>{_formato_en_linea(l)}</p>")
+            i += 1
+    return "\n".join(partes)
 
 def extract_pdf_to_document_data(pdf_bytes: bytes) -> Dict[str, Any]:
     """
@@ -43,9 +145,9 @@ def extract_pdf_to_document_data(pdf_bytes: bytes) -> Dict[str, Any]:
                 full_paragraphs.append(clean_text)
 
                 if is_heading and len(clean_text) < 50:
-                    html_parts.append(f"<h3>{clean_text}</h3>")
+                    html_parts.append(f"<h3>{escape(clean_text)}</h3>")
                 else:
-                    html_parts.append(f"<p>{clean_text}</p>")
+                    html_parts.append(f"<p>{escape(clean_text)}</p>")
 
         pages_data.append({
             "page_num": page_num,
@@ -56,7 +158,7 @@ def extract_pdf_to_document_data(pdf_bytes: bytes) -> Dict[str, Any]:
     doc.close()
 
     full_plain_text = "\n\n".join(full_paragraphs)
-    full_html = "".join(html_parts) if html_parts else f"<p>{full_plain_text}</p>"
+    full_html = "".join(html_parts) if html_parts else f"<p>{escape(full_plain_text)}</p>"
 
     return {
         "total_pages": len(pages_data),
@@ -116,6 +218,14 @@ def compile_html_to_pdf(html_text: str, doc_title: str = "Documento") -> bytes:
       li {{
         margin-bottom: 4px;
       }}
+      table {{
+        border-collapse: collapse;
+        margin-bottom: 10px;
+      }}
+      td, th {{
+        border: 1px solid #999999;
+        padding: 4px;
+      }}
       blockquote {{
         border-left: 4px solid #3b8ed0;
         padding-left: 12px;
@@ -148,9 +258,86 @@ def compile_html_to_pdf(html_text: str, doc_title: str = "Documento") -> bytes:
     writer.close()
     return buf.getvalue()
 
+class _HtmlToDocx(HTMLParser):
+    """Traduce el HTML básico del editor (h1-h3, p, li, blockquote, b, i, tablas) a un documento Word."""
+
+    ESTILOS = {"h1": "Heading 1", "h2": "Heading 2", "h3": "Heading 3", "li": "List Bullet", "blockquote": "Quote"}
+
+    def __init__(self, documento):
+        super().__init__(convert_charrefs=True)
+        self.doc = documento
+        self.parrafo = None
+        self.bold = self.italic = 0
+        self.filas = None
+        self.omitir = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("style", "script", "title"):
+            self.omitir += 1
+        elif tag in self.ESTILOS:
+            self.parrafo = self.doc.add_paragraph(style=self.ESTILOS[tag])
+        elif tag == "p":
+            self._nuevo_parrafo()
+        elif tag in ("b", "strong"):
+            self.bold += 1
+        elif tag in ("i", "em"):
+            self.italic += 1
+        elif tag == "br" and self.parrafo is not None:
+            self.parrafo.add_run().add_break()
+        elif tag == "table":
+            self.filas = []
+        elif tag == "tr" and self.filas is not None:
+            self.filas.append([])
+        elif tag in ("td", "th") and self.filas:
+            self.filas[-1].append("")
+
+    def handle_endtag(self, tag):
+        if tag in ("style", "script", "title"):
+            self.omitir = max(0, self.omitir - 1)
+        elif tag in self.ESTILOS or tag == "p":
+            self.parrafo = None
+        elif tag in ("b", "strong"):
+            self.bold = max(0, self.bold - 1)
+        elif tag in ("i", "em"):
+            self.italic = max(0, self.italic - 1)
+        elif tag == "table" and self.filas is not None:
+            self._volcar_tabla()
+
+    def handle_data(self, data):
+        if self.omitir:
+            return
+        if self.filas is not None:
+            if self.filas and self.filas[-1]:
+                self.filas[-1][-1] += data
+            return
+        if self.parrafo is None:
+            if not data.strip():
+                return
+            self._nuevo_parrafo()
+        run = self.parrafo.add_run(data)
+        run.bold = True if self.bold else None
+        run.italic = True if self.italic else None
+
+    def _nuevo_parrafo(self):
+        self.parrafo = self.doc.add_paragraph()
+        self.parrafo.paragraph_format.line_spacing = 1.15
+        self.parrafo.paragraph_format.space_after = Pt(6)
+
+    def _volcar_tabla(self):
+        filas = [f for f in self.filas if f]
+        self.filas = None
+        if not filas:
+            return
+        tabla = self.doc.add_table(rows=len(filas), cols=max(len(f) for f in filas), style="Table Grid")
+        for i, fila in enumerate(filas):
+            for j, texto in enumerate(fila):
+                run = tabla.cell(i, j).paragraphs[0].add_run(texto.strip())
+                run.bold = True if i == 0 else None
+
 def compile_html_to_docx(html_text: str, doc_title: str = "Documento") -> bytes:
     """
-    Convierte el texto editado en el procesador Word a un archivo nativo Microsoft Word (.docx).
+    Convierte el HTML del procesador Word a un archivo nativo Microsoft Word (.docx).
+    Para texto escrito en el editor, pasarlo antes por text_to_html().
     """
     doc = docx.Document()
 
@@ -161,72 +348,9 @@ def compile_html_to_docx(html_text: str, doc_title: str = "Documento") -> bytes:
         section.left_margin = Inches(1.0)
         section.right_margin = Inches(1.0)
 
-    # Si es texto plano o HTML básico, dividir por líneas o etiquetas
-    # Reemplazar saltos y normalizar
-    clean_html = re.sub(r'</?(div|span)[^>]*>', '', html_text)
-
-    # Dividir por etiquetas de bloque: h1, h2, h3, p, li
-    tokens = re.split(r'(<h[1-3][^>]*>.*?</h[1-3]>|<p[^>]*>.*?</p>|<li[^>]*>.*?</li>)', clean_html, flags=re.DOTALL | re.IGNORECASE)
-
-    has_content = False
-    for tok in tokens:
-        tok = tok.strip()
-        if not tok:
-            continue
-
-        # Encabezado 1
-        m_h1 = re.match(r'<h1[^>]*>(.*?)</h1>', tok, re.DOTALL | re.IGNORECASE)
-        if m_h1:
-            clean_t = re.sub(r'<[^>]+>', '', m_h1.group(1)).strip()
-            if clean_t:
-                doc.add_heading(clean_t, level=1)
-                has_content = True
-            continue
-
-        # Encabezado 2
-        m_h2 = re.match(r'<h2[^>]*>(.*?)</h2>', tok, re.DOTALL | re.IGNORECASE)
-        if m_h2:
-            clean_t = re.sub(r'<[^>]+>', '', m_h2.group(1)).strip()
-            if clean_t:
-                doc.add_heading(clean_t, level=2)
-                has_content = True
-            continue
-
-        # Encabezado 3
-        m_h3 = re.match(r'<h3[^>]*>(.*?)</h3>', tok, re.DOTALL | re.IGNORECASE)
-        if m_h3:
-            clean_t = re.sub(r'<[^>]+>', '', m_h3.group(1)).strip()
-            if clean_t:
-                doc.add_heading(clean_t, level=3)
-                has_content = True
-            continue
-
-        # Lista
-        m_li = re.match(r'<li[^>]*>(.*?)</li>', tok, re.DOTALL | re.IGNORECASE)
-        if m_li:
-            clean_t = re.sub(r'<[^>]+>', '', m_li.group(1)).strip()
-            if clean_t:
-                doc.add_paragraph(clean_t, style='List Bullet')
-                has_content = True
-            continue
-
-        # Párrafo normal
-        m_p = re.match(r'<p[^>]*>(.*?)</p>', tok, re.DOTALL | re.IGNORECASE)
-        p_content = m_p.group(1) if m_p else tok
-        clean_p = re.sub(r'<[^>]+>', '', p_content).strip()
-        if clean_p:
-            p = doc.add_paragraph()
-            p.paragraph_format.line_spacing = 1.15
-            p.paragraph_format.space_after = Pt(6)
-            p.add_run(clean_p)
-            has_content = True
-
-    if not has_content:
-        # Fallback si no había tags formales
-        plain_t = re.sub(r'<[^>]+>', '', html_text).strip()
-        for par in plain_t.split("\n\n"):
-            if par.strip():
-                doc.add_paragraph(par.strip())
+    conversor = _HtmlToDocx(doc)
+    conversor.feed(html_text)
+    conversor.close()
 
     buf = io.BytesIO()
     doc.save(buf)

@@ -11,7 +11,7 @@ echo    EJECUTANDO PRUEBAS DE CONVERSION
 echo =========================================================
 echo.
 
-python -m pytest test_converters.py -v -s
+python -m pytest test_converters.py test_regresiones.py -v -s
 if %ERRORLEVEL% NEQ 0 (
     echo.
     echo [ADVERTENCIA] Algunas pruebas fallaron o arrojaron advertencias.

@@ -71,26 +71,33 @@ def get_dwg2svg_path():
         return str(p)
     return shutil.which("dwg2SVG.exe") or shutil.which("dwg2SVG")
 
-def ensure_libredwg(callback=None):
+def get_dxf2dwg_path():
+    """Retorna la ruta a dxf2dwg segun el sistema operativo."""
+    if os.name != 'nt':
+        sys_exe = shutil.which("dxf2dwg")
+        if sys_exe:
+            return sys_exe
+        local_bin = BIN_DIR / "linux" / "bin" / "dxf2dwg"
+        return str(local_bin) if local_bin.is_file() else None
+
+    p = BIN_DIR / "dxf2dwg.exe"
+    if p.is_file():
+        return str(p)
+    return shutil.which("dxf2dwg.exe") or shutil.which("dxf2dwg")
+
+def ensure_libredwg(callback=None, get_path=get_dwg2dxf_path):
     """
     Verifica que LibreDWG este disponible.
     En Windows: descarga el zip para Windows si falta.
     En Linux: descarga y extrae el paquete para Linux si falta en el sistema.
+    get_path indica que herramienta se necesita (dwg2dxf por defecto).
     """
-    if get_dwg2dxf_path():
+    if get_path():
         return True
 
     # Caso Linux / Streamlit Cloud
     if os.name != 'nt':
         linux_dir = BIN_DIR / "linux"
-        linux_bin = linux_dir / "bin" / "dwg2dxf"
-        if linux_bin.is_file():
-            try:
-                os.chmod(str(linux_bin), 0o755)
-            except Exception:
-                pass
-            return True
-
         linux_dir.mkdir(parents=True, exist_ok=True)
         try:
             import urllib.request, tarfile, io, ssl
@@ -103,7 +110,7 @@ def ensure_libredwg(callback=None):
 
             with tarfile.open(fileobj=io.BytesIO(data), mode='r:bz2') as tar:
                 for m in tar.getmembers():
-                    if m.name in ['bin/dwg2dxf', 'bin/dwg2SVG', 'lib/libredwg.so.0', 'lib/libredwg.so.0.0.11']:
+                    if m.name in ['bin/dwg2dxf', 'bin/dxf2dwg', 'bin/dwg2SVG', 'lib/libredwg.so.0', 'lib/libredwg.so.0.0.11']:
                         tar.extract(m, path=str(linux_dir))
 
             for p in (linux_dir / "bin").glob("*"):
@@ -112,7 +119,7 @@ def ensure_libredwg(callback=None):
                 except Exception:
                     pass
 
-            return get_dwg2dxf_path() is not None
+            return get_path() is not None
         except Exception as e:
             if callback:
                 callback(f"Advertencia: No se pudo configurar LibreDWG en Linux: {e}")
@@ -141,7 +148,7 @@ def ensure_libredwg(callback=None):
 
         if zip_path.exists():
             zip_path.unlink()
-        return get_dwg2dxf_path() is not None
+        return get_path() is not None
     except Exception as e:
         if callback:
             callback(f"Advertencia: No se pudo descargar LibreDWG: {e}")

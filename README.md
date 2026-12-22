@@ -73,5 +73,5 @@ Herramienta autónoma, privada y sin suscripciones para la edición vectorial de
 
 3. **Ejecutar Pruebas Automatizadas:**
    ```bash
-   python -m pytest test_converters.py -v
+   python -m pytest test_converters.py test_regresiones.py -v
    ```
