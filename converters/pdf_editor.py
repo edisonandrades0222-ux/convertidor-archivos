@@ -1,5 +1,7 @@
 import os
+import re
 import math
+import base64
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Union
 import pymupdf as fitz
@@ -407,6 +409,109 @@ def apply_editor_overlay_to_page(page: fitz.Page, overlay_bytes: bytes):
     nat_rect = page.rect * page.derotation_matrix
     rot_val = page.rotation if hasattr(page, "rotation") else 0
     page.insert_image(nat_rect, stream=overlay_bytes, rotate=rot_val, overlay=True)
+
+def _color_css(valor: Any) -> Tuple[Optional[Tuple[float, float, float]], float]:
+    """Interpreta '#rrggbb', 'rgb()', 'rgba()' o 'transparent'. Retorna (color o None, opacidad)."""
+    if not valor or valor == "transparent":
+        return None, 0.0
+    m = re.match(r"rgba?\(([^)]+)\)", valor)
+    if m:
+        n = [float(x) for x in m.group(1).split(",")]
+        alfa = n[3] if len(n) > 3 else 1.0
+        return (tuple(v / 255.0 for v in n[:3]), alfa) if alfa > 0 else (None, 0.0)
+    return parse_color(valor), 1.0
+
+def _dibujar_trazo(page: fitz.Page, fig: Dict[str, Any], p0: fitz.Point, matriz: fitz.Matrix):
+    borde, op_borde = _color_css(fig.get("borde"))
+    relleno, op_relleno = _color_css(fig.get("relleno"))
+    if not fig.get("grosor"):
+        borde = None
+    if borde is None and relleno is None:
+        return
+    shape = page.new_shape()
+    actual = inicio = p0
+    for cmd in fig["trazado"]:
+        pts = [p0 + (cmd[i], cmd[i + 1]) for i in range(1, len(cmd), 2)]
+        if cmd[0] == "M":
+            actual = inicio = pts[0]
+        elif cmd[0] == "L":
+            if pts[0] != actual:
+                shape.draw_line(actual, pts[0])
+            actual = pts[0]
+        elif cmd[0] == "Q":  # cuadrática expresada como cúbica
+            q, fin = pts
+            shape.draw_bezier(actual, actual + (q - actual) * (2 / 3), fin + (q - fin) * (2 / 3), fin)
+            actual = fin
+        elif cmd[0] == "C":
+            shape.draw_bezier(actual, *pts)
+            actual = pts[2]
+        elif cmd[0] == "Z":
+            if actual != inicio:
+                shape.draw_line(actual, inicio)
+            actual = inicio
+    if not shape.draw_cont:
+        return
+    dash = fig.get("punteado")
+    opacidad = float(fig.get("opacidad", 1.0))
+    shape.finish(
+        color=borde, fill=relleno, width=float(fig.get("grosor") or 0),
+        dashes=f"[{' '.join(str(d) for d in dash)}] 0" if dash else None,
+        lineCap={"round": 1, "square": 2}.get(fig.get("extremo"), 0),
+        lineJoin={"round": 1, "bevel": 2}.get(fig.get("union"), 0),
+        closePath=fig["trazado"][-1][0] == "Z",
+        stroke_opacity=opacidad * op_borde, fill_opacity=opacidad * op_relleno,
+        morph=(p0, matriz)
+    )
+    shape.commit()
+
+_FUENTES_PDF = {"helvetica": ("helv", "hebo", "heit", "hebi"),
+                "times": ("tiro", "tibo", "tiit", "tibi"),
+                "courier": ("cour", "cobo", "coit", "cobi")}
+
+def _dibujar_texto(page: fitz.Page, fig: Dict[str, Any], p0: fitz.Point, matriz: fitz.Matrix):
+    color, alfa = _color_css(fig.get("color"))
+    if color is None:
+        return
+    opacidad = float(fig.get("opacidad", 1.0)) * alfa
+    fuente = _FUENTES_PDF[fig["fuente"]][bool(fig.get("negrita")) + 2 * bool(fig.get("cursiva"))]
+    tam = float(fig["tamano"])
+    for linea in fig["lineas"]:
+        if not linea["texto"].strip():
+            continue
+        ini = p0 + (linea["x"], linea["y"])
+        page.insert_text(ini, linea["texto"], fontsize=tam, fontname=fuente, color=color,
+                         stroke_opacity=opacidad, fill_opacity=opacidad, morph=(p0, matriz))
+        if fig.get("subrayado"):
+            shape = page.new_shape()
+            shape.draw_line(ini + (0, tam * 0.12), ini + (linea["ancho"], tam * 0.12))
+            shape.finish(color=color, width=tam / 15, stroke_opacity=opacidad, morph=(p0, matriz))
+            shape.commit()
+
+def apply_editor_figures(page: fitz.Page, figuras: List[Dict[str, Any]]):
+    """
+    Incrusta en la página las figuras del editor visual como vectores y texto real
+    (nítidos a cualquier zoom o tamaño de impresión), respetando el orden de capas.
+
+    Se dibujan en una hoja auxiliar con la orientación que ve el usuario y esa hoja
+    se superpone completa, de modo que la rotación de la página se resuelve una sola vez.
+    """
+    if not figuras:
+        return
+    with fitz.open() as aux:
+        hoja = aux.new_page(width=page.rect.width, height=page.rect.height)
+        for fig in figuras:
+            if fig["tipo"] == "imagen":
+                caja = fitz.Rect(fig["x"], fig["y"], fig["x"] + fig["w"], fig["y"] + fig["h"])
+                hoja.insert_image(caja, stream=base64.b64decode(fig["datos"].split(",")[-1]), keep_proportion=False)
+                continue
+            a, b, c, d, e, f = (float(v) for v in fig["matriz"])
+            # El lienzo tiene el eje Y hacia abajo y el PDF hacia arriba
+            p0, matriz = fitz.Point(e, f), fitz.Matrix(a, -b, -c, d, 0, 0)
+            if fig["tipo"] == "texto":
+                _dibujar_texto(hoja, fig, p0, matriz)
+            else:
+                _dibujar_trazo(hoja, fig, p0, matriz)
+        page.show_pdf_page(page.rect * page.derotation_matrix, aux, 0, rotate=page.rotation, overlay=True)
 
 def apply_canvas_elements_to_pdf(
     pdf_input: Union[str, Path, bytes],

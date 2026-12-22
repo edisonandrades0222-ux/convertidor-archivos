@@ -1,11 +1,40 @@
 import os
 import io
 import math
+import re
 import shutil
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Union
 import pymupdf as fitz
 from PIL import Image
+
+def parse_page_ranges(texto: str, total: int) -> List[Tuple[int, int]]:
+    """
+    Interpreta '1-3, 5, 8-10' como tramos (desde, hasta), en páginas desde 1.
+    Lanza ValueError con un mensaje claro si algo no se entiende o no existe.
+    """
+    tramos = []
+    for parte in re.split(r"[,;]", texto or ""):
+        parte = parte.strip()
+        if not parte:
+            continue
+        m = re.fullmatch(r"(\d+)(?:\s*[-–]\s*(\d+))?", parte)
+        if not m:
+            raise ValueError(f"No se entiende '{parte}'. Usa números y rangos, por ejemplo: 1-3, 5, 8-10.")
+        desde = int(m.group(1))
+        hasta = int(m.group(2) or desde)
+        if desde > hasta:
+            raise ValueError(f"El rango '{parte}' está al revés.")
+        if desde < 1 or desde > total:
+            raise ValueError(f"La página {desde} no existe: el documento tiene {total}.")
+        tramos.append((desde, min(hasta, total)))
+    if not tramos:
+        raise ValueError("Indica al menos una página.")
+    return tramos
+
+def expand_page_ranges(texto: str, total: int) -> List[int]:
+    """Lista de páginas (desde 1) descritas por parse_page_ranges, en el orden escrito."""
+    return [n for desde, hasta in parse_page_ranges(texto, total) for n in range(desde, hasta + 1)]
 
 def merge_pdfs(pdf_paths: List[Union[str, Path]], output_path: Union[str, Path]) -> str:
     """
@@ -52,25 +81,13 @@ def split_pdf(
             sub_doc.close()
             created_files.append(str(out_file))
     else:
-        # Procesar rangos especificados por el usuario
-        range_parts = [r.strip() for r in ranges.split(",") if r.strip()]
-        for idx, part in enumerate(range_parts):
-            if "-" in part:
-                tokens = part.split("-")
-                start = max(1, int(tokens[0])) - 1
-                end = min(total_pages, int(tokens[1])) - 1
-            else:
-                p_num = int(part)
-                start = max(1, p_num) - 1
-                end = min(total_pages, p_num) - 1
-
-            if start <= end and start < total_pages:
-                out_file = out_dir / f"{stem}_rango_{idx + 1}_{start + 1}-{end + 1}.pdf"
-                sub_doc = fitz.open()
-                sub_doc.insert_pdf(doc, from_page=start, to_page=end)
-                sub_doc.save(str(out_file), deflate=True)
-                sub_doc.close()
-                created_files.append(str(out_file))
+        for idx, (desde, hasta) in enumerate(parse_page_ranges(ranges, total_pages)):
+            out_file = out_dir / f"{stem}_rango_{idx + 1}_{desde}-{hasta}.pdf"
+            sub_doc = fitz.open()
+            sub_doc.insert_pdf(doc, from_page=desde - 1, to_page=hasta - 1)
+            sub_doc.save(str(out_file), deflate=True)
+            sub_doc.close()
+            created_files.append(str(out_file))
 
     doc.close()
     return created_files
@@ -87,7 +104,10 @@ def remove_pages(
     doc = fitz.open(str(pdf_path))
     total = len(doc)
     # Convertir a 0-based index y ordenar en orden descendente para borrar sin alterar índices
-    zero_based = sorted([p - 1 for p in pages_to_remove if 1 <= p <= total], reverse=True)
+    zero_based = sorted({p - 1 for p in pages_to_remove if 1 <= p <= total}, reverse=True)
+    if len(zero_based) >= total:
+        doc.close()
+        raise ValueError("No se pueden eliminar todas las páginas del documento.")
     for p in zero_based:
         doc.delete_page(p)
 
@@ -263,25 +283,18 @@ def watermark_pdf(
                 w = im_w * scale
                 h = im_h * scale
                 img_rect = fitz.Rect(cx - w/2, cy - h/2, cx + w/2, cy + h/2)
-                page.insert_image(img_rect, filename=str(image_path), overlay=True)
+                page.insert_image(img_rect * page.derotation_matrix, filename=str(image_path), rotate=page.rotation, overlay=True)
         elif text:
-            # Marca de agua con texto rotado
-            # Usar shape o insert_text con matriz de rotación
-            rad = math.radians(angle)
-            # Calcular posición estimada para centrar texto
-            approx_w = len(text) * font_size * 0.5
-            start_x = cx - (approx_w / 2.0) * math.cos(rad)
-            start_y = cy - (approx_w / 2.0) * math.sin(rad)
-            
-            # En PyMuPDF podemos insertar el texto con morph=(point, matrix) para rotación exacta
-            morph = (fitz.Point(cx, cy), fitz.Matrix(angle))
+            # Centrada según lo que se ve en pantalla, aunque la página venga rotada
+            ancho = fitz.get_text_length(text, fontname="helv", fontsize=font_size)
+            centro = fitz.Point(cx, cy) * page.derotation_matrix
             page.insert_text(
-                fitz.Point(cx - approx_w / 2.0, cy),
+                centro + (-ancho / 2.0, font_size * 0.35),
                 text,
                 fontsize=font_size,
                 fontname="helv",
                 color=norm_color,
-                morph=morph,
+                morph=(centro, fitz.Matrix(angle + page.rotation)),
                 stroke_opacity=opacity,
                 fill_opacity=opacity
             )
@@ -311,8 +324,8 @@ def add_page_numbers(
     total = len(doc)
 
     for i, page in enumerate(doc):
-        label = format_template.format(page=i + 1, total=total)
-        text_w = len(label) * font_size * 0.55
+        label = format_template.replace("{page}", str(i + 1)).replace("{total}", str(total))
+        text_w = fitz.get_text_length(label, fontname="helv", fontsize=font_size)
         p_rect = page.rect
 
         if position == "bottom_center":
@@ -328,7 +341,7 @@ def add_page_numbers(
         else:
             pos = fitz.Point(margin, margin + font_size)
 
-        page.insert_text(pos, label, fontsize=font_size, fontname="helv", color=norm_c)
+        page.insert_text(pos * page.derotation_matrix, label, fontsize=font_size, fontname="helv", color=norm_c, rotate=page.rotation)
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -377,9 +390,47 @@ def pdf_to_pptx(pdf_path: Union[str, Path], output_path: Union[str, Path]) -> st
     prs.save(str(output_path))
     return str(output_path)
 
-def pdf_to_excel(pdf_path: Union[str, Path], output_path: Union[str, Path]) -> str:
+_NUMERO = {
+    # miles con punto y decimales con coma
+    "cl": re.compile(r"(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?|\d+\.\d{1,2}"),
+    # miles con coma y decimales con punto
+    "us": re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"),
+}
+
+def parse_number(texto: str, formato: str = "cl") -> Optional[Tuple[Union[int, float], str]]:
+    """
+    Convierte un monto escrito ('$ 1.250.000', '(1.200)', '12,5%') en (número, formato de celda Excel).
+    Retorna None si no es claramente un número: RUT, fechas, códigos con ceros a la izquierda, etc.
+    """
+    t = texto.strip().replace("\u00a0", " ")
+    negativo = bool(re.fullmatch(r"\(.+\)", t))
+    if negativo:
+        t = t[1:-1].strip()
+    signo = re.match(r"(\$?)\s*([-−]?)\s*(\$?)\s*(.+?)\s*(%?)$", t)
+    if not signo:
+        return None
+    negativo = negativo or bool(signo.group(2))
+    pesos, cuerpo, pct = signo.group(1) or signo.group(3), signo.group(4), signo.group(5)
+    if formato not in _NUMERO or not _NUMERO[formato].fullmatch(cuerpo):
+        return None
+    if re.match(r"0\d", cuerpo) or len(re.sub(r"\D", "", cuerpo)) > 15:
+        return None
+    if formato == "cl" and not re.fullmatch(r"\d+\.\d{1,2}", cuerpo):
+        cuerpo = cuerpo.replace(".", "").replace(",", ".")
+    cuerpo = cuerpo.replace(",", "")
+    decimales = len(cuerpo.split(".")[1]) if "." in cuerpo else 0
+    valor = float(cuerpo) if decimales else int(cuerpo)
+    if negativo:
+        valor = -valor
+    if pct:
+        return valor / 100, "0" + ("." + "0" * decimales if decimales else "") + "%"
+    miles = "#,##0" if pesos or re.search(r"\d[.,]\d{3}\b", t) else "0"
+    return valor, ('"$"' if pesos else "") + miles + ("." + "0" * decimales if decimales else "")
+
+def pdf_to_excel(pdf_path: Union[str, Path], output_path: Union[str, Path], number_format: str = "cl") -> str:
     """
     Detecta automáticamente tablas en el PDF y las exporta a un libro Excel (.xlsx).
+    number_format: 'cl' (1.234,56), 'us' (1,234.56) o 'texto' para no convertir montos a números.
     Equivalente a 'PDF a Excel' de iLovePDF.
     """
     import openpyxl
@@ -390,7 +441,6 @@ def pdf_to_excel(pdf_path: Union[str, Path], output_path: Union[str, Path]) -> s
     wb.remove(wb.active)
 
     doc = fitz.open(str(pdf_path))
-    found_any_table = False
 
     header_font = Font(bold=True, color="FFFFFF")
     header_fill = PatternFill(start_color="1F497D", end_color="1F497D", fill_type="solid")
@@ -404,7 +454,6 @@ def pdf_to_excel(pdf_path: Union[str, Path], output_path: Union[str, Path]) -> s
     for i, page in enumerate(doc):
         tabs = page.find_tables()
         if tabs.tables:
-            found_any_table = True
             ws = wb.create_sheet(title=f"Página_{i + 1}")
             row_idx = 1
             for t_idx, tab in enumerate(tabs):
@@ -418,7 +467,14 @@ def pdf_to_excel(pdf_path: Union[str, Path], output_path: Union[str, Path]) -> s
 
                 for r_i, row in enumerate(df_data):
                     for c_i, val in enumerate(row):
-                        cell = ws.cell(row=row_idx, column=c_i + 1, value=str(val or "").strip())
+                        texto = str(val or "").strip()
+                        cell = ws.cell(row=row_idx, column=c_i + 1)
+                        numero = parse_number(texto, number_format) if r_i else None
+                        if numero:
+                            cell.value, cell.number_format = numero
+                        elif texto:
+                            cell.value = texto
+                            cell.data_type = "s"  # un texto que empieza con "=" no es una fórmula
                         cell.border = thin_border
                         if r_i == 0:
                             cell.font = header_font
@@ -459,21 +515,34 @@ def crop_pdf(
     doc = fitz.open(str(pdf_path))
 
     for page in doc:
-        rect = page.rect
-        new_rect = fitz.Rect(
-            rect.x0 + left_m,
-            rect.y0 + top_m,
-            rect.x1 - right_m,
-            rect.y1 - bottom_m
-        )
-        if new_rect.width > 20 and new_rect.height > 20:
-            page.set_cropbox(new_rect)
+        # Márgenes según lo que se ve, llevados a la hoja sin rotar y al recorte que ya tuviera
+        rect = page.rect + (left_m, top_m, -right_m, -bottom_m)
+        if rect.width > 20 and rect.height > 20:
+            origen = page.cropbox_position
+            page.set_cropbox((rect * page.derotation_matrix).normalize() + (origen.x, origen.y, origen.x, origen.y))
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path), deflate=True)
     doc.close()
     return str(output_path)
+
+def reorganize_pages(pdf_bytes: bytes, orden: List[Tuple[int, int]]) -> bytes:
+    """
+    Reordena, elimina y gira páginas en un solo paso.
+    orden: lista de (página original desde 0, giro adicional en grados). Las que no aparecen se eliminan.
+    """
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        paginas = [int(p) for p, _ in orden]
+        if not paginas:
+            raise ValueError("Debe quedar al menos una página.")
+        if len(set(paginas)) != len(paginas) or min(paginas) < 0 or max(paginas) >= len(doc):
+            raise ValueError("El orden de páginas no corresponde a este documento.")
+        doc.select(paginas)
+        for page, (_, giro) in zip(doc, orden):
+            if giro % 360:
+                page.set_rotation((page.rotation + int(giro)) % 360)
+        return doc.tobytes(deflate=True, garbage=3)
 
 def rotate_page_bytes(pdf_bytes: bytes, page_number: int, angle: int = 90) -> bytes:
     """Rota la página indicada (0-indexed) de un flujo de bytes PDF."""

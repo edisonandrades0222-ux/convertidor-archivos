@@ -34,10 +34,14 @@ Herramienta autónoma, privada y sin suscripciones para la edición vectorial de
 - **PDF a Imágenes (`.png`, `.jpg`):** Extracción empaquetada en `.zip`.
 - **PDF a Texto Plano (`.txt`).**
 - **Planos AutoCAD (DWG / DXF) a PDF Vectorial:** Soporte completo de Láminas / Layouts con cajetín, estilo monocromático (estilo `monochrome.ctb`), tamaños normalizados (A0, A1, A2, A3, A4, Carta, Oficio) y grosores de línea.
-- **Imágenes a PDF:** Combina fotos o documentos en un único PDF.
+- **Imágenes a PDF:** Combina fotos o documentos en un único PDF, derechas y en hoja Carta, A4 o del tamaño de la imagen.
+- **Word, Excel y PowerPoint a PDF:** Requiere LibreOffice instalado en el equipo o servidor.
+- **OCR sin IA:** Convierte escaneos en PDF buscable o texto, en español e inglés, sin enviar el documento a otro servicio.
+- **Conversión por lotes:** Varios archivos del mismo tipo a la vez, con descarga en `.zip`.
 
 ### 3. 📑 Organizar y Optimizar PDF (Suite iLovePDF)
 - **🔗 Unir PDFs (Merge):** Combina múltiples archivos en el orden deseado.
+- **🧩 Ordenar Páginas:** Miniaturas para arrastrar, girar y eliminar hojas.
 - **✂️ Dividir PDF (Split):** Extrae rangos específicos (ej. 1-3, 5, 8-10) o separa cada página en un PDF independiente.
 - **⚡ Comprimir PDF (Función de Pago en iLovePDF):**
   - **Compresión Extrema:** Mínimo peso de archivo.
@@ -60,6 +64,19 @@ Herramienta autónoma, privada y sin suscripciones para la edición vectorial de
 - **📋 Resumen Ejecutivo:** Síntesis estructurada, puntos críticos y hallazgos clave.
 - **💬 Chat Interactivo con tu PDF:** Pregúntale cualquier duda al documento y recibe respuestas fundamentadas.
 - **🌐 Traducción Multilingüe:** Traduce documentos completos manteniendo la coherencia conceptual.
+
+---
+
+## 🔑 Claves opcionales
+
+Se configuran como variables de entorno, o en Streamlit Cloud en **Settings > Secrets**. Nunca se escriben en el código.
+
+| Variable | Para qué sirve |
+|---|---|
+| `APP_PASSWORD` | Pide una clave para entrar a la app. Sin ella, la app queda abierta. |
+| `GEMINI_API_KEY` | Activa el asistente Gemini. |
+
+Ejemplo en Secrets: `APP_PASSWORD = "tu-clave"`
 
 ---
 

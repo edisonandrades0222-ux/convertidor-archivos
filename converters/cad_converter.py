@@ -270,6 +270,7 @@ def dxf_to_pdf(
     total_layouts = len(target_layouts)
 
     def _render_layout(lay_to_draw):
+        error = None
         page_to_use = _get_page_for_layout(lay_to_draw, paper_size, orientation)
 
         # 1. Intentar PyMuPdfBackend (motor vectorial ultra nítido y rápido)
@@ -281,8 +282,8 @@ def dxf_to_pdf(
                 pdf_b = backend.get_pdf_bytes(page_to_use)
                 if pdf_b and len(pdf_b) > 200:
                     return pdf_b
-        except Exception:
-            pass
+        except Exception as e:
+            error = e
 
         # 1b. Si falló, intentar PyMuPdfBackend con filtro seguro de entidades
         try:
@@ -298,8 +299,8 @@ def dxf_to_pdf(
                 pdf_b = backend.get_pdf_bytes(page_to_use)
                 if pdf_b and len(pdf_b) > 200:
                     return pdf_b
-        except Exception:
-            pass
+        except Exception as e:
+            error = e
 
         # 2. Fallback con MatplotlibBackend (modo headless Agg)
         try:
@@ -324,8 +325,8 @@ def dxf_to_pdf(
             pdf_b = buf.getvalue()
             if pdf_b and len(pdf_b) > 500:
                 return pdf_b
-        except Exception:
-            pass
+        except Exception as e:
+            error = e
 
         # 3. Si la lámina está vacía o no se pudo renderizar, crear página informativa
         try:
@@ -335,7 +336,12 @@ def dxf_to_pdf(
             page_p = doc_placeholder.new_page(width=w_pt, height=h_pt)
             lay_name = getattr(lay_to_draw, 'name', 'Lámina')
             page_p.insert_text((50, 72), f"Lámina: {lay_name}", fontsize=16)
-            page_p.insert_text((50, 100), "(Esta lámina no contiene entidades vectoriales visibles o está vacía)", fontsize=10)
+            if error:
+                page_p.insert_text((50, 100), "(ERROR: esta lámina no se pudo dibujar. Revísala en el plano original.)", fontsize=10, color=(0.8, 0, 0))
+                if progress_callback:
+                    progress_callback(f"Advertencia: la lámina '{lay_name}' no se pudo dibujar ({error}).")
+            else:
+                page_p.insert_text((50, 100), "(Esta lámina no contiene entidades vectoriales visibles o está vacía)", fontsize=10)
             buf = doc_placeholder.tobytes()
             doc_placeholder.close()
             return buf

@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageOps
 
 def pdf_to_docx(pdf_path, output_path=None, progress_callback=None):
     """
@@ -82,9 +82,13 @@ def pdf_to_images(pdf_path, output_folder=None, img_format="png", dpi=200, progr
         progress_callback(f"Se generaron {len(generated_files)} imágenes en {output_folder.name}")
     return generated_files
 
-def images_to_pdf(image_paths, output_pdf_path, progress_callback=None):
+# Tamaños de hoja en puntos (vertical)
+PAGE_SIZES = {"carta": (612, 792), "a4": (595, 842)}
+
+def images_to_pdf(image_paths, output_pdf_path, progress_callback=None, page_size=None):
     """
-    Combina una lista de imágenes en un único archivo PDF.
+    Combina una lista de imágenes en un único archivo PDF, derechas según la orientación
+    con que se tomó la foto. page_size: None (hoja del tamaño de la imagen), 'carta' o 'a4'.
     """
     if not image_paths:
         raise ValueError("No se proporcionaron imágenes para convertir a PDF.")
@@ -97,10 +101,32 @@ def images_to_pdf(image_paths, output_pdf_path, progress_callback=None):
         
     pil_images = []
     for idx, img_p in enumerate(image_paths):
-        img = Image.open(img_p)
-        if img.mode != "RGB":
-            img = img.convert("RGB")
-        pil_images.append(img)
+        with Image.open(img_p) as original:
+            img = ImageOps.exif_transpose(original)
+            if img.mode in ("RGBA", "LA", "P"):
+                # Lo transparente queda blanco, no negro
+                img = img.convert("RGBA")
+                fondo = Image.new("RGB", img.size, "white")
+                fondo.paste(img, mask=img.getchannel("A"))
+                img = fondo
+            pil_images.append(img.convert("RGB"))
+
+    if page_size:
+        import io
+        import pymupdf
+        with pymupdf.open() as doc:
+            for img in pil_images:
+                w, h = PAGE_SIZES[page_size]
+                if img.width > img.height:
+                    w, h = h, w
+                page = doc.new_page(width=w, height=h)
+                buf = io.BytesIO()
+                img.save(buf, "JPEG", quality=90)
+                page.insert_image(page.rect + (28, 28, -28, -28), stream=buf.getvalue())
+            doc.save(str(output_pdf_path))
+        if progress_callback:
+            progress_callback(f"PDF generado exitosamente: {output_pdf_path.name}")
+        return str(output_pdf_path)
         
     first_img = pil_images[0]
     rest_imgs = pil_images[1:] if len(pil_images) > 1 else []

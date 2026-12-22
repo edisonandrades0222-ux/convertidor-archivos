@@ -491,6 +491,14 @@
   let historyIndex = -1;
   let isHistoryProcessing = false;
 
+  // Documento cargado y fondo que había al guardar (para limpiar las figuras ya incrustadas)
+  let currentDocId = null;
+  let currentBg = null;
+  let bgAlGuardar = null;
+
+  // Las flechas son Path con tipo propio: Fabric necesita saber reconstruirlas al deshacer
+  fabric.Arrow = { fromObject: fabric.Path.fromObject };
+
   // Elementos UI de Estilo
   const strokeColorInput = document.getElementById("stroke-color");
   const fillColorInput = document.getElementById("fill-color");
@@ -608,6 +616,7 @@
     if (isHistoryProcessing || !canvas) return;
     // Serializar solo objetos propios (excluyendo fondo)
     const jsonStr = JSON.stringify(canvas.toDatalessJSON(['selectable', 'evented', 'isRedaction']));
+    if (jsonStr === historyStack[historyIndex]) return;  // sin cambios: no gastar un "deshacer"
     if (historyIndex < historyStack.length - 1) {
       historyStack = historyStack.slice(0, historyIndex + 1);
     }
@@ -1239,7 +1248,93 @@
   });
 
   // =========================================================================
-  // GUARDAR Y EXPORTAR OVERLAY PIXEL-PERFECT A STREAMLIT
+  // EXPORTAR FIGURAS COMO VECTORES
+  // =========================================================================
+  // Trazado de cada figura en sus propias coordenadas (origen en su centro)
+  function trazado(o) {
+    const w = o.width / 2, h = o.height / 2;
+    if (o.type === "rect" && !o.rx && !o.ry) {
+      return [["M", -w, -h], ["L", w, -h], ["L", w, h], ["L", -w, h], ["Z"]];
+    }
+    if (o.type === "circle") {
+      const r = o.radius, k = r * 0.5522847;
+      return [["M", r, 0], ["C", r, k, k, r, 0, r], ["C", -k, r, -r, k, -r, 0],
+              ["C", -r, -k, -k, -r, 0, -r], ["C", k, -r, r, -k, r, 0], ["Z"]];
+    }
+    if (o.type === "triangle") {
+      return [["M", -w, h], ["L", 0, -h], ["L", w, h], ["Z"]];
+    }
+    if (o.type === "line") {
+      const p = o.calcLinePoints();
+      return [["M", p.x1, p.y1], ["L", p.x2, p.y2]];
+    }
+    if (o.type === "polygon") {
+      return o.points.map((p, i) => [i ? "L" : "M", p.x - o.pathOffset.x, p.y - o.pathOffset.y]).concat([["Z"]]);
+    }
+    if ((o.type === "path" || o.type === "arrow") && o.path.every(c => "MLQCZz".includes(c[0]))) {
+      return o.path.map(c => [c[0].toUpperCase()].concat(
+        c.slice(1).map((v, i) => v - (i % 2 ? o.pathOffset.y : o.pathOffset.x))));
+    }
+    return null;
+  }
+
+  // Textos con tipografías que el PDF trae de fábrica; el resto se exporta como imagen nítida
+  function lineasDeTexto(o) {
+    const familia = o.fontFamily.toLowerCase();
+    const fuente = familia.includes("times") ? "times" : familia.includes("courier") ? "courier"
+      : (familia.startsWith("helvetica") || familia === "sans-serif") ? "helvetica" : null;
+    const conEstilos = Object.values(o.styles || {}).some(l => Object.keys(l).length);
+    if (!fuente || conEstilos || !/^[\x20-\x7e\xa1-\xff\n]*$/.test(o.text)) return null;
+    const lineas = [];
+    let y = -o.height / 2;
+    o._textLines.forEach((chars, i) => {
+      const alto = o.getHeightOfLine(i);
+      lineas.push({
+        texto: chars.join(""),
+        x: -o.width / 2 + o._getLineLeftOffset(i),
+        y: y + alto / o.lineHeight * (1 - o._fontSizeFraction),
+        ancho: o.getLineWidth(i)
+      });
+      y += alto;
+    });
+    return { fuente, lineas };
+  }
+
+  function exportarFigura(o, sx, sy) {
+    const m = o.calcTransformMatrix();
+    const base = {
+      matriz: [m[0] * sx, m[1] * sy, m[2] * sx, m[3] * sy, m[4] * sx, m[5] * sy],
+      opacidad: o.opacity
+    };
+    if (o.type === "i-text" || o.type === "text") {
+      const t = lineasDeTexto(o);
+      if (t) {
+        return Object.assign(base, {
+          tipo: "texto", fuente: t.fuente, lineas: t.lineas, tamano: o.fontSize, color: o.fill,
+          negrita: o.fontWeight === "bold", cursiva: o.fontStyle === "italic", subrayado: !!o.underline
+        });
+      }
+    }
+    const d = trazado(o);
+    if (d) {
+      return Object.assign(base, {
+        tipo: "trazo", trazado: d, borde: o.stroke, relleno: o.type === "line" ? null : o.fill,
+        grosor: o.strokeWidth, punteado: o.strokeDashArray || null,
+        extremo: o.strokeLineCap, union: o.strokeLineJoin
+      });
+    }
+    // Firmas, imágenes, sellos y emojis: imagen a 300 dpi (o a la resolución original si es mayor)
+    let mult = Math.max(300 / 72 * sx, o.type === "image" ? 1 / Math.abs(o.scaleX) : 0);
+    const caja = o.getBoundingRect(true, true);
+    mult = Math.min(mult, 4000 / Math.max(caja.width, caja.height));
+    const el = o.toCanvasElement({ multiplier: mult, enableRetinaScaling: false });
+    const c = o.getCenterPoint();
+    const w = el.width / mult * sx, h = el.height / mult * sy;
+    return { tipo: "imagen", x: c.x * sx - w / 2, y: c.y * sy - h / 2, w, h, datos: el.toDataURL("image/png") };
+  }
+
+  // =========================================================================
+  // GUARDAR EN EL PDF
   // =========================================================================
   document.getElementById("btn-save").onclick = async () => {
     if (!canvas) return;
@@ -1266,31 +1361,14 @@
         return { x: b.left * ptX, y: b.top * ptY, w: b.width * ptX, h: b.height * ptY };
       });
 
-      // 2. Ocultar fondo temporalmente para exportar únicamente las figuras
-      const bg = canvas.backgroundImage;
-      canvas.backgroundImage = null;
-      canvas.renderAll();
-
-      // Exportar en dimensiones exactas del PDF con 0% de distorsión
-      const mult = pdfPageWidth / canvas.getWidth();
-      const overlayDataUrl = canvas.toDataURL({
-        format: "png",
-        left: 0,
-        top: 0,
-        width: canvas.getWidth(),
-        height: canvas.getHeight(),
-        multiplier: mult,
-        enableRetinaScaling: false
-      });
-
-      // Restaurar fondo en pantalla
-      canvas.backgroundImage = bg;
-      canvas.renderAll();
+      // 2. Convertir cada figura a vectores, en orden de capas
+      const figuras = canvas.getObjects().map(o => exportarFigura(o, ptX, ptY));
+      bgAlGuardar = currentBg;
 
       // Enviar a Streamlit / PyMuPDF
       sendToStreamlit({
         status: "success",
-        overlay_png: overlayDataUrl,
+        figuras: figuras,
         redactions: redactions,
         page_index: pageIndex,
         timestamp: Date.now()
@@ -1349,7 +1427,10 @@
       canvas.on('object:modified', () => { if (!isHistoryProcessing) saveHistoryState(); });
       canvas.on('object:removed', () => { if (!isHistoryProcessing) saveHistoryState(); });
     } else {
-      if (currentLoadedPage !== pageIndex) {
+      const guardado = bgAlGuardar !== null && args.bg_image_base64 !== bgAlGuardar;
+      if (currentLoadedPage !== pageIndex || currentDocId !== args.doc_id || guardado) {
+        // Página u otro documento nuevo, o figuras ya incrustadas en el fondo recién guardado
+        bgAlGuardar = null;
         canvas.clear();
         historyStack = [];
         historyIndex = -1;
@@ -1358,6 +1439,9 @@
       canvas.setHeight(displayH);
     }
     currentLoadedPage = pageIndex;
+    currentDocId = args.doc_id;
+    currentBg = args.bg_image_base64;
+    if (historyStack.length === 0) saveHistoryState();  // estado inicial: permite deshacer la primera figura
 
     const bgImageSrc = args.bg_image_base64;
     if (bgImageSrc) {

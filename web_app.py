@@ -1,6 +1,8 @@
 import os
 import sys
 import hashlib
+import hmac
+import time
 import tempfile
 import shutil
 import io
@@ -22,16 +24,20 @@ pdf_interactive_editor = components.declare_component(
     path=str(INTERACTIVE_EDITOR_DIR)
 )
 
-# Importar conversores y herramientas del sistema
-from converters.cad_converter import (
-    dwg_to_pdf, dwg_to_dxf, dxf_to_pdf, dxf_to_dwg, dxf_to_image,
-    ensure_ezdxf_fonts
+# Componente de miniaturas para ordenar páginas
+page_organizer = components.declare_component(
+    "page_organizer",
+    path=str(BASE_DIR / "frontend" / "page_organizer")
 )
-from converters.pdf_converter import pdf_to_docx, pdf_to_images, images_to_pdf, pdf_to_text
-from converters.image_converter import convert_image
+
+# Importar conversores y herramientas del sistema
+from converters.cad_converter import ensure_ezdxf_fonts
+from converters.office_converter import EXTENSIONES as EXT_OFFICE, PLANILLAS, get_soffice_path
+from converters.pdf_converter import images_to_pdf
+from converters.universal import CAD, IMAGENES, categoria, convertir, destinos, nombre_libre
 from converters.pdf_editor import (
     render_pdf_page_to_image, apply_all_figures_to_pdf,
-    apply_editor_overlay_to_page, apply_editor_redactions,
+    apply_editor_redactions, apply_editor_figures,
     draw_vector_arrow, draw_vector_circle, draw_vector_rect,
     draw_vector_line, add_vector_text, add_permanent_redaction, add_image_overlay
 )
@@ -39,7 +45,7 @@ try:
     from converters.pdf_advanced_tools import (
         merge_pdfs, split_pdf, remove_pages, extract_pages, rotate_pages,
         compress_pdf, protect_pdf, unlock_pdf, watermark_pdf, add_page_numbers,
-        pdf_to_pptx, pdf_to_excel, crop_pdf,
+        crop_pdf, expand_page_ranges, reorganize_pages,
         rotate_page_bytes, insert_blank_page_bytes, duplicate_page_bytes,
         delete_page_bytes, extract_single_page_bytes
     )
@@ -124,6 +130,28 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+def exigir_clave():
+    """
+    Pide la clave de acceso si el dueño configuró APP_PASSWORD (Streamlit Cloud > Settings > Secrets).
+    Sin esa variable la app queda abierta, como antes.
+    """
+    clave = os.environ.get("APP_PASSWORD")
+    if not clave or st.session_state.get("acceso_ok"):
+        return
+    st.title("🔒 Universal PDF & CAD Suite")
+    with st.form("form_acceso"):
+        intento = st.text_input("Clave de acceso:", type="password", key="clave_acceso")
+        entrar = st.form_submit_button("Entrar", type="primary")
+    if entrar:
+        if hmac.compare_digest(intento.encode("utf-8"), clave.encode("utf-8")):
+            st.session_state["acceso_ok"] = True
+            st.rerun()
+        time.sleep(1)  # frena los intentos automáticos
+        st.error("Clave incorrecta.")
+    st.stop()
+
+exigir_clave()
+
 def guardar_vista_word():
     """Traspasa lo escrito en el cuadro de texto a la página (o documento) que se estaba editando."""
     ss = st.session_state
@@ -144,6 +172,18 @@ def reemplazar_vista_word(vista, texto):
         st.session_state["word_doc"].set_page(vista - 1, texto)
     st.session_state["word_view"] = None
     st.rerun()
+
+@st.cache_data(max_entries=3, show_spinner=False)
+def generar_miniaturas(pdf_bytes):
+    """Miniatura JPG de cada página, lista para mostrar en el navegador."""
+    import pymupdf
+    minis = []
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for page in doc:
+            zoom = 260 / max(page.rect.width, page.rect.height)
+            jpg = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).tobytes("jpeg", jpg_quality=70)
+            minis.append("data:image/jpeg;base64," + base64.b64encode(jpg).decode("ascii"))
+    return minis
 
 # Encabezado principal
 col_t1, col_t2 = st.columns([4, 1])
@@ -339,6 +379,7 @@ with tabs[0]:
             with down_c1:
                 docx_bytes = compile_html_to_docx(word_html, doc_title=Path(edit_uploaded.name).stem)
                 st.download_button(
+                    on_click="ignore",
                     label="📄 Descargar como Word Editable (.docx)",
                     data=docx_bytes,
                     file_name=f"{Path(edit_uploaded.name).stem}_editado.docx",
@@ -350,6 +391,7 @@ with tabs[0]:
             with down_c2:
                 pdf_compiled_bytes = compile_html_to_pdf(word_html, doc_title=Path(edit_uploaded.name).stem)
                 st.download_button(
+                    on_click="ignore",
                     label="📥 Descargar como PDF Listo (.pdf)",
                     data=pdf_compiled_bytes,
                     file_name=f"{Path(edit_uploaded.name).stem}_editado_word.pdf",
@@ -451,6 +493,7 @@ with tabs[0]:
             with act_col5:
                 single_page_pdf = extract_single_page_bytes(pdf_bytes, current_page)
                 st.download_button(
+                    on_click="ignore",
                     label=f"📑 Extraer Pág. {current_page + 1}",
                     data=single_page_pdf,
                     file_name=f"{Path(edit_uploaded.name).stem}_pag_{current_page + 1}.pdf",
@@ -471,6 +514,7 @@ with tabs[0]:
                 page_index=current_page,
                 page_width=page_w,
                 page_height=page_h,
+                doc_id=file_sig,
                 key=f"visual_canvas_{current_page}"
             )
     
@@ -478,18 +522,14 @@ with tabs[0]:
             if editor_output and isinstance(editor_output, dict):
                 overlay_ts = editor_output.get("timestamp")
                 last_ts = st.session_state.get("last_processed_overlay_ts")
-                if overlay_ts and overlay_ts != last_ts and editor_output.get("overlay_png"):
+                if overlay_ts and overlay_ts != last_ts and editor_output.get("figuras"):
                     st.session_state["last_processed_overlay_ts"] = overlay_ts
-                    overlay_data = editor_output["overlay_png"]
-                    if "," in overlay_data:
-                        overlay_data = overlay_data.split(",")[1]
                     try:
-                        overlay_bytes = base64.b64decode(overlay_data)
                         doc_edit = fitz.open(stream=pdf_bytes, filetype="pdf")
                         p_edit = doc_edit[current_page]
                         zonas_censura = editor_output.get("redactions") or []
                         quedan_trazos = apply_editor_redactions(p_edit, zonas_censura)
-                        apply_editor_overlay_to_page(p_edit, overlay_bytes)
+                        apply_editor_figures(p_edit, editor_output["figuras"])
                         saved_pdf = doc_edit.tobytes(deflate=True, garbage=3)
                         doc_edit.close()
                         st.session_state["current_editing_pdf"] = saved_pdf
@@ -514,6 +554,7 @@ with tabs[0]:
                 dl_col1, dl_col2 = st.columns([3, 1])
                 with dl_col1:
                     st.download_button(
+                        on_click="ignore",
                         label="📥 Descargar PDF Editado Completo",
                         data=st.session_state["saved_interactive_pdf"],
                         file_name=f"{Path(edit_uploaded.name).stem}_editado.pdf",
@@ -585,43 +626,56 @@ with tabs[0]:
 # =========================================================================
 with tabs[1]:
     st.header("⚡ Convertidor Universal de Archivos")
-    st.caption("PDF a Word / Excel / PPTX | AutoCAD DWG / DXF a PDF Vectorial | Imágenes")
+    st.caption("PDF a Word / Excel / PPTX | Word, Excel y PowerPoint a PDF | OCR de escaneos | AutoCAD DWG / DXF | Imágenes")
 
-    conv_uploaded = st.file_uploader(
-        "Selecciona el archivo para convertir:", 
-        type=["pdf", "dwg", "dxf", "png", "jpg", "jpeg", "webp", "bmp", "tiff"],
+    hay_office = get_soffice_path() is not None
+    tipos = [".pdf"] + CAD + IMAGENES + (EXT_OFFICE if hay_office else [])
+    conv_files = st.file_uploader(
+        "Selecciona uno o varios archivos del mismo tipo:",
+        type=[t[1:] for t in tipos],
+        accept_multiple_files=True,
         key="converter_uploader"
     )
 
-    if conv_uploaded:
-        fn = conv_uploaded.name
-        fext = Path(fn).suffix.lower()
-        st.info(f"📄 **Archivo cargado:** `{fn}` ({conv_uploaded.size / 1024:.1f} KB)")
+    if conv_files:
+        exts = {Path(f.name).suffix.lower() for f in conv_files}
+        peso = sum(f.size for f in conv_files) / 1024
+        if len(conv_files) == 1:
+            st.info(f"📄 **Archivo cargado:** `{conv_files[0].name}` ({peso:.1f} KB)")
+        else:
+            st.info(f"📄 **{len(conv_files)} archivos cargados** ({peso:,.1f} KB en total)")
 
-        target_fmt = None
-        cad_opts = {}
+        opciones_destino = destinos(exts)
+        if not opciones_destino:
+            st.warning("⚠️ Los archivos son de distinto tipo. Sube juntos solo PDF, solo planos, solo imágenes o solo documentos de Office.")
+        else:
+            cat = categoria(next(iter(exts)))
+            etiqueta = {"pdf": "Convertir PDF a:", "cad": "Convertir plano CAD a:",
+                        "imagen": "Convertir imagen a:", "office": "Convertir documento a:"}[cat]
+            target_fmt = st.selectbox(etiqueta, list(opciones_destino.values()))
+            destino = next(c for c, t in opciones_destino.items() if t == target_fmt)
+            conv_opts = {}
+            combinar = False
 
-        if fext == ".pdf":
-            target_fmt = st.selectbox(
-                "Convertir PDF a:",
-                [
-                    "Word Editable (.docx)",
-                    "Excel con Tablas Estructuradas (.xlsx) ⭐ iLovePDF",
-                    "PowerPoint Presentación Diapositivas (.pptx) ⭐ iLovePDF",
-                    "Imágenes PNG en ZIP (.png)",
-                    "Imágenes JPG en ZIP (.jpg)",
-                    "Texto Plano (.txt)"
-                ]
-            )
-        elif fext in [".dwg", ".dxf"]:
-            opts = ["Documento PDF Vectorial (.pdf)"]
-            if fext == ".dwg":
-                opts.append("Plano DXF (.dxf)")
-            else:
-                opts.extend(["Plano DWG (.dwg)", "Imagen PNG (.png)", "Imagen JPG (.jpg)"])
-            target_fmt = st.selectbox("Convertir plano CAD a:", opts)
-
-            if "PDF" in target_fmt:
+            if destino == "xlsx":
+                fmt_num = st.selectbox(
+                    "Montos en el PDF:",
+                    ["Chile: 1.234.567,89", "Estados Unidos: 1,234,567.89", "Dejar todo como texto"],
+                    help="Los montos se guardan como números para poder sumarlos. RUT, fechas y códigos quedan como texto."
+                )
+                conv_opts["formato_numeros"] = {"C": "cl", "E": "us", "D": "texto"}[fmt_num[0]]
+            elif destino in ("ocr_pdf", "ocr_txt"):
+                st.caption("Reconoce español e inglés sin usar Gemini ni otro servicio externo. Demora algunos segundos por página.")
+            elif cat == "office" and exts & PLANILLAS:
+                conv_opts["una_pagina_por_hoja"] = st.checkbox("Excel: ajustar cada hoja a una sola página", value=True)
+            elif cat == "imagen" and destino == "pdf":
+                hoja = st.selectbox("Tamaño de hoja:", ["Igual a la imagen", "Carta", "A4"])
+                conv_opts["hoja_imagen"] = {"Carta": "carta", "A4": "a4"}.get(hoja)
+                if len(conv_files) > 1:
+                    combinar = st.checkbox("Combinar todas las imágenes en un solo PDF", value=True)
+                    if combinar and st.checkbox("Ordenar por nombre de archivo", value=False):
+                        conv_files = sorted(conv_files, key=lambda f: f.name.lower())
+            elif cat == "cad" and destino == "pdf":
                 with st.expander("📐 Opciones Avanzadas CAD", expanded=True):
                     c1, c2 = st.columns(2)
                     with c1:
@@ -632,112 +686,66 @@ with tabs[1]:
                         ps = st.selectbox("Tamaño de hoja:", ["Auto (Detectar en CAD)", "A3", "A4", "A2", "A1", "A0", "Carta", "Oficio"])
                         ori = st.radio("Orientación:", ["Horizontal", "Vertical"], horizontal=True)
 
-                    cad_opts = {
+                    conv_opts["cad"] = {
                         "space_mode": "all_layouts" if "Todos" in sc else ("model" if "Modelo" in sc else "layout"),
                         "color_mode": "monochrome" if "Monocromático" in colr else "color",
                         "lineweight_scale": float(lw.split("(")[1].split("x")[0]),
                         "paper_size": "Auto" if "Auto" in ps else ps.split()[0],
                         "orientation": "portrait" if ori == "Vertical" else "landscape"
                     }
-        else:
-            target_fmt = st.selectbox("Convertir imagen a:", ["Documento PDF (.pdf)", "Imagen PNG (.png)", "Imagen JPG (.jpg)", "Imagen WEBP (.webp)", "Icono (.ico)"])
 
-        if st.button("🚀 Iniciar Conversión", type="primary", use_container_width=True, key="btn_run_conversion"):
-            with st.spinner("Procesando conversión..."):
+            if st.button("🚀 Iniciar Conversión", type="primary", use_container_width=True, key="btn_run_conversion"):
+                total = len(conv_files)
+                barra = st.progress(0.0, text="Preparando...")
+                errores = []
                 with tempfile.TemporaryDirectory() as tmpdir:
-                    tmpp = Path(tmpdir)
-                    in_p = tmpp / fn
-                    with open(in_p, "wb") as f:
-                        f.write(conv_uploaded.getbuffer())
+                    salida = Path(tmpdir) / "resultado"
+                    salida.mkdir()
+                    entradas = []
+                    for i, f in enumerate(conv_files):
+                        # Una subcarpeta por archivo: dos con el mismo nombre no se pisan
+                        ruta = Path(tmpdir) / f"{i:03d}" / f.name
+                        ruta.parent.mkdir()
+                        ruta.write_bytes(f.getbuffer())
+                        entradas.append(ruta)
 
-                    out_p = None
-                    mimetype = "application/octet-stream"
-                    out_name = f"{in_p.stem}_convertido"
+                    if combinar:
+                        try:
+                            images_to_pdf(entradas, salida / "imagenes_combinadas.pdf", page_size=conv_opts.get("hoja_imagen"))
+                        except Exception as err:
+                            errores.append(f"No se pudieron combinar: {err}")
+                    else:
+                        for i, ruta in enumerate(entradas):
+                            def progreso(msg, i=i, nombre=ruta.name):
+                                if msg.startswith("Advertencia"):
+                                    st.warning(f"⚠️ `{nombre}`: {msg}")
+                                else:
+                                    barra.progress(i / total, text=f"{nombre}: {msg}")
+                            progreso(f"archivo {i + 1} de {total}")
+                            try:
+                                hecho = convertir(ruta, ruta.parent / "salida", destino, conv_opts, progreso)
+                                shutil.move(str(hecho), str(nombre_libre(salida / hecho.name)))
+                            except Exception as err:
+                                errores.append(f"`{ruta.name}`: {err}")
+                    barra.empty()
 
-                    try:
-                        if fext == ".pdf" and "Word" in target_fmt:
-                            out_p = tmpp / f"{in_p.stem}.docx"
-                            pdf_to_docx(in_p, out_p)
-                            mimetype = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                            out_name = f"{in_p.stem}.docx"
-                        elif fext == ".pdf" and "Excel" in target_fmt:
-                            out_p = tmpp / f"{in_p.stem}.xlsx"
-                            pdf_to_excel(in_p, out_p)
-                            mimetype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                            out_name = f"{in_p.stem}.xlsx"
-                        elif fext == ".pdf" and "PowerPoint" in target_fmt:
-                            out_p = tmpp / f"{in_p.stem}.pptx"
-                            pdf_to_pptx(in_p, out_p)
-                            mimetype = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                            out_name = f"{in_p.stem}.pptx"
-                        elif fext == ".pdf" and "Imágenes" in target_fmt:
-                            fmt = "png" if "PNG" in target_fmt else "jpg"
-                            fld = tmpp / "imgs"
-                            pdf_to_images(in_p, fld, img_format=fmt)
-                            zip_p = shutil.make_archive(str(tmpp / f"{in_p.stem}_imagenes"), 'zip', fld)
-                            out_p = Path(zip_p)
-                            mimetype = "application/zip"
-                            out_name = f"{in_p.stem}_imagenes.zip"
-                        elif fext == ".pdf" and "Texto" in target_fmt:
-                            out_p = tmpp / f"{in_p.stem}.txt"
-                            pdf_to_text(in_p, out_p)
-                            mimetype = "text/plain; charset=utf-8"
-                            out_name = f"{in_p.stem}.txt"
-                        elif fext == ".dwg" and "PDF" in target_fmt:
-                            out_p = tmpp / f"{in_p.stem}.pdf"
-                            dwg_to_pdf(in_p, out_p, **cad_opts)
-                            mimetype = "application/pdf"
-                            out_name = f"{in_p.stem}.pdf"
-                        elif fext == ".dxf" and "PDF" in target_fmt:
-                            out_p = tmpp / f"{in_p.stem}.pdf"
-                            dxf_to_pdf(in_p, out_p, **cad_opts)
-                            mimetype = "application/pdf"
-                            out_name = f"{in_p.stem}.pdf"
-                        elif fext == ".dwg" and "DXF" in target_fmt:
-                            out_p = tmpp / f"{in_p.stem}.dxf"
-                            dwg_to_dxf(in_p, out_p)
-                            mimetype = "image/vnd.dxf"
-                            out_name = out_p.name
-                        elif fext == ".dxf" and "DWG" in target_fmt:
-                            out_p = tmpp / f"{in_p.stem}.dwg"
-                            avisos = []
-                            dxf_to_dwg(in_p, out_p, progress_callback=avisos.append)
-                            for aviso in avisos:
-                                if aviso.startswith("Advertencia"):
-                                    st.warning(f"⚠️ {aviso}")
-                            mimetype = "image/vnd.dwg"
-                            out_name = out_p.name
-                        elif fext == ".dxf":
-                            fmt = "png" if "PNG" in target_fmt else "jpg"
-                            out_p = tmpp / f"{in_p.stem}.{fmt}"
-                            dxf_to_image(in_p, out_p, img_format=fmt)
-                            mimetype = "image/png" if fmt == "png" else "image/jpeg"
-                            out_name = out_p.name
-                        elif fext in [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"] and "PDF" in target_fmt:
-                            out_p = tmpp / f"{in_p.stem}.pdf"
-                            images_to_pdf([in_p], out_p)
-                            mimetype = "application/pdf"
-                            out_name = f"{in_p.stem}.pdf"
+                    for e in errores:
+                        st.error(f"❌ Error durante la conversión: {e}")
+                    hechos = sorted(salida.iterdir())
+                    if hechos:
+                        if len(hechos) == 1:
+                            final = hechos[0]
+                            st.success(f"🎉 Conversión exitosa: `{final.name}`")
                         else:
-                            fmt_target = target_fmt.split("(")[-1].replace(")", "").replace(".", "").strip().lower()
-                            out_p = tmpp / f"{in_p.stem}.{fmt_target}"
-                            convert_image(in_p, target_format=fmt_target, output_path=out_p)
-                            mimetype = f"image/{fmt_target}"
-                            out_name = f"{in_p.stem}.{fmt_target}"
-
-                        if out_p and out_p.exists():
-                            with open(out_p, "rb") as rf:
-                                res_bytes = rf.read()
-                            st.success(f"🎉 Conversión exitosa: `{out_name}`")
-                            st.download_button(
-                                label=f"📥 Descargar {out_name}",
-                                data=res_bytes,
-                                file_name=out_name,
-                                mime=mimetype,
-                                use_container_width=True
-                            )
-                    except Exception as err:
-                        st.error(f"❌ Error durante la conversión: {err}")
+                            final = Path(shutil.make_archive(str(Path(tmpdir) / "archivos_convertidos"), "zip", salida))
+                            st.success(f"🎉 Conversión exitosa: {len(hechos)} de {total} archivos")
+                        st.download_button(
+                            on_click="ignore",
+                            label=f"📥 Descargar {final.name}",
+                            data=final.read_bytes(),
+                            file_name=final.name,
+                            use_container_width=True
+                        )
 
 # =========================================================================
 # PESTAÑA 3: ORGANIZAR Y OPTIMIZAR PDF (iLovePDF GRATUITO)
@@ -750,6 +758,7 @@ with tabs[2]:
         "Herramienta:",
         [
             "🔗 Unir PDFs (Merge)",
+            "🧩 Ordenar Páginas (Miniaturas)",
             "✂️ Dividir PDF (Split)",
             "⚡ Comprimir PDF (Reducción de tamaño)",
             "🔄 Rotar Páginas",
@@ -787,9 +796,38 @@ with tabs[2]:
                         with open(out_merged, "rb") as rf:
                             data_m = rf.read()
                         st.success("🎉 ¡PDFs unidos exitosamente!")
-                        st.download_button("📥 Descargar PDF Combinado", data=data_m, file_name="documentos_unidos.pdf", mime="application/pdf")
+                        st.download_button(on_click="ignore", label="📥 Descargar PDF Combinado", data=data_m, file_name="documentos_unidos.pdf", mime="application/pdf")
                     except Exception as err:
                         st.error(f"❌ No se pudieron unir: {err}. Si alguno tiene contraseña, desbloquéalo primero en la pestaña 4.")
+
+    # 1b. ORDENAR PÁGINAS CON MINIATURAS
+    elif "Ordenar" in tool_mode:
+        st.subheader("🧩 Ordenar, Girar y Eliminar Páginas")
+        org_f = st.file_uploader("Carga el PDF a ordenar:", type=["pdf"], key="org_file")
+        if org_f:
+            org_bytes = org_f.getvalue()
+            org_id = hashlib.sha256(org_bytes).hexdigest()
+            try:
+                with st.spinner("Generando miniaturas..."):
+                    minis = generar_miniaturas(org_bytes)
+            except Exception as err:
+                st.error(f"❌ No se pudo abrir el PDF: {err}. Si tiene contraseña, desbloquéalo primero en la pestaña 4.")
+            else:
+                cambios = page_organizer(miniaturas=minis, doc_id=org_id, key="page_organizer", default=None)
+                if cambios and cambios.get("doc_id") == org_id:
+                    try:
+                        org_res = reorganize_pages(org_bytes, cambios["orden"])
+                        st.success(f"🎉 Listo: el PDF quedó con {len(cambios['orden'])} páginas en el nuevo orden.")
+                        st.download_button(
+                            on_click="ignore",
+                            label="📥 Descargar PDF Ordenado",
+                            data=org_res,
+                            file_name=f"{Path(org_f.name).stem}_ordenado.pdf",
+                            mime="application/pdf",
+                            type="primary"
+                        )
+                    except Exception as err:
+                        st.error(f"❌ {err}")
 
     # 2. DIVIDIR PDF
     elif "Dividir" in tool_mode:
@@ -802,17 +840,20 @@ with tabs[2]:
                 ranges_val = st.text_input("Ingresa los rangos separados por comas:", "1-2, 3")
 
             if st.button("🚀 Dividir PDF", type="primary"):
-                with tempfile.TemporaryDirectory() as td:
-                    in_sp = Path(td) / split_f.name
-                    with open(in_sp, "wb") as f:
-                        f.write(split_f.getbuffer())
-                    out_dir = Path(td) / "divididos"
-                    created = split_pdf(in_sp, out_dir, ranges=ranges_val if "Rangos" in split_opt else None)
-                    zip_res = shutil.make_archive(str(Path(td) / "paginas_divididas"), 'zip', out_dir)
-                    with open(zip_res, "rb") as zf:
-                        z_bytes = zf.read()
-                    st.success(f"🎉 Se crearon {len(created)} archivos PDF.")
-                    st.download_button("📥 Descargar Archivos Divididos (.zip)", data=z_bytes, file_name=f"{in_sp.stem}_dividido.zip", mime="application/zip")
+                try:
+                    with tempfile.TemporaryDirectory() as td:
+                        in_sp = Path(td) / split_f.name
+                        with open(in_sp, "wb") as f:
+                            f.write(split_f.getbuffer())
+                        out_dir = Path(td) / "divididos"
+                        created = split_pdf(in_sp, out_dir, ranges=ranges_val if "Rangos" in split_opt else None)
+                        zip_res = shutil.make_archive(str(Path(td) / "paginas_divididas"), 'zip', out_dir)
+                        with open(zip_res, "rb") as zf:
+                            z_bytes = zf.read()
+                        st.success(f"🎉 Se crearon {len(created)} archivos PDF.")
+                        st.download_button(on_click="ignore", label="📥 Descargar Archivos Divididos (.zip)", data=z_bytes, file_name=f"{in_sp.stem}_dividido.zip", mime="application/zip")
+                except ValueError as err:
+                    st.error(f"❌ {err}")
 
     # 3. COMPRIMIR PDF
     elif "Comprimir" in tool_mode:
@@ -840,7 +881,7 @@ with tabs[2]:
                     col_m1.metric("Peso Original", f"{o_sz / 1024:.1f} KB")
                     col_m2.metric("Peso Comprimido", f"{c_sz / 1024:.1f} KB")
                     col_m3.metric("Ahorro de Espacio", f"{ahorro:.1f}%")
-                    st.download_button("📥 Descargar PDF Comprimido", data=comp_bytes, file_name=out_cp.name, mime="application/pdf", use_container_width=True)
+                    st.download_button(on_click="ignore", label="📥 Descargar PDF Comprimido", data=comp_bytes, file_name=out_cp.name, mime="application/pdf", use_container_width=True)
 
     # 4. ROTAR PÁGINAS
     elif "Rotar" in tool_mode:
@@ -858,7 +899,7 @@ with tabs[2]:
                     with open(out_rp, "rb") as rf:
                         r_bytes = rf.read()
                     st.success("🎉 ¡Páginas rotadas exitosamente!")
-                    st.download_button("📥 Descargar PDF Rotado", data=r_bytes, file_name=out_rp.name, mime="application/pdf")
+                    st.download_button(on_click="ignore", label="📥 Descargar PDF Rotado", data=r_bytes, file_name=out_rp.name, mime="application/pdf")
 
     # 5. ELIMINAR / EXTRAER PÁGINAS
     elif "Eliminar" in tool_mode or "Extraer" in tool_mode:
@@ -867,16 +908,18 @@ with tabs[2]:
         pe_f = st.file_uploader("Carga el archivo PDF:", type=["pdf"], key="pe_file")
         if pe_f:
             pages_str = st.text_input(
-                f"Ingresa los números de página a {'eliminar' if is_remove else 'conservar'} (separados por coma, ej: 1, 3, 5):",
+                f"Páginas a {'eliminar' if is_remove else 'conservar'} (números y rangos, ej: 1-3, 5, 8-10):",
                 "2" if is_remove else "1, 3"
             )
             if st.button(f"🚀 {'Eliminar Páginas' if is_remove else 'Extraer Páginas'}", type="primary"):
                 try:
-                    num_list = [int(p.strip()) for p in pages_str.split(",") if p.strip().isdigit()]
                     with tempfile.TemporaryDirectory() as td:
                         in_pep = Path(td) / pe_f.name
                         with open(in_pep, "wb") as f:
                             f.write(pe_f.getbuffer())
+                        import pymupdf
+                        with pymupdf.open(in_pep) as d_pep:
+                            num_list = expand_page_ranges(pages_str, len(d_pep))
                         out_pep = Path(td) / f"{in_pep.stem}_{'modificado' if is_remove else 'extraido'}.pdf"
                         if is_remove:
                             remove_pages(in_pep, num_list, out_pep)
@@ -885,7 +928,7 @@ with tabs[2]:
                         with open(out_pep, "rb") as rf:
                             pe_bytes = rf.read()
                         st.success("🎉 Documento procesado con éxito.")
-                        st.download_button("📥 Descargar PDF Resultante", data=pe_bytes, file_name=out_pep.name, mime="application/pdf")
+                        st.download_button(on_click="ignore", label="📥 Descargar PDF Resultante", data=pe_bytes, file_name=out_pep.name, mime="application/pdf")
                 except Exception as e:
                     st.error(f"Error: {e}")
 
@@ -911,7 +954,7 @@ with tabs[2]:
                     with open(out_cr, "rb") as rf:
                         cr_bytes = rf.read()
                     st.success("🎉 PDF recortado exitosamente.")
-                    st.download_button("📥 Descargar PDF Recortado", data=cr_bytes, file_name=out_cr.name, mime="application/pdf")
+                    st.download_button(on_click="ignore", label="📥 Descargar PDF Recortado", data=cr_bytes, file_name=out_cr.name, mime="application/pdf")
 
 # =========================================================================
 # PESTAÑA 4: SEGURIDAD Y HERRAMIENTAS PRO (iLovePDF PREMIUM)
@@ -958,7 +1001,7 @@ with tabs[3]:
                         with open(out_pr, "rb") as rf:
                             pr_bytes = rf.read()
                         st.success("🎉 ¡PDF encriptado exitosamente con AES-256 bits!")
-                        st.download_button("📥 Descargar PDF Protegido", data=pr_bytes, file_name=out_pr.name, mime="application/pdf")
+                        st.download_button(on_click="ignore", label="📥 Descargar PDF Protegido", data=pr_bytes, file_name=out_pr.name, mime="application/pdf")
 
     # 2. DESBLOQUEAR PDF
     elif "Desbloquear" in sec_tool:
@@ -977,7 +1020,7 @@ with tabs[3]:
                         with open(out_ul, "rb") as rf:
                             ul_bytes = rf.read()
                         st.success("🎉 PDF desbloqueado. Se han eliminado las contraseñas y restricciones.")
-                        st.download_button("📥 Descargar PDF Desbloqueado", data=ul_bytes, file_name=out_ul.name, mime="application/pdf")
+                        st.download_button(on_click="ignore", label="📥 Descargar PDF Desbloqueado", data=ul_bytes, file_name=out_ul.name, mime="application/pdf")
                 except Exception as err:
                     st.error(f"Error al desbloquear: {err}")
 
@@ -1004,7 +1047,7 @@ with tabs[3]:
                     with open(out_wm, "rb") as rf:
                         wm_bytes = rf.read()
                     st.success("🎉 Marca de agua aplicada en todas las páginas.")
-                    st.download_button("📥 Descargar PDF con Marca de Agua", data=wm_bytes, file_name=out_wm.name, mime="application/pdf")
+                    st.download_button(on_click="ignore", label="📥 Descargar PDF con Marca de Agua", data=wm_bytes, file_name=out_wm.name, mime="application/pdf")
 
     # 4. NUMERAR PÁGINAS
     elif "Numerar" in sec_tool:
@@ -1048,7 +1091,7 @@ with tabs[3]:
                     with open(out_nm, "rb") as rf:
                         nm_bytes = rf.read()
                     st.success("🎉 Páginas numeradas correctamente.")
-                    st.download_button("📥 Descargar PDF Numerado", data=nm_bytes, file_name=out_nm.name, mime="application/pdf")
+                    st.download_button(on_click="ignore", label="📥 Descargar PDF Numerado", data=nm_bytes, file_name=out_nm.name, mime="application/pdf")
 
     # 5. FIRMAR PDF
     elif "Firmar" in sec_tool:
@@ -1087,7 +1130,7 @@ with tabs[3]:
                     with open(out_sg, "rb") as rf:
                         sg_bytes = rf.read()
                     st.success("🎉 ¡Firma estampada con éxito!")
-                    st.download_button("📥 Descargar PDF Firmado", data=sg_bytes, file_name=out_sg.name, mime="application/pdf")
+                    st.download_button(on_click="ignore", label="📥 Descargar PDF Firmado", data=sg_bytes, file_name=out_sg.name, mime="application/pdf")
 
 # =========================================================================
 # PESTAÑA 5: ASISTENTE GEMINI AI (gemini-3.8-flash)
@@ -1126,7 +1169,8 @@ with tabs[4]:
                             st.markdown("### 📄 Texto y Tablas Extraídas:")
                             st.markdown(ocr_result)
                             st.download_button(
-                                "📥 Descargar Transcripción (.txt / Markdown)",
+                                on_click="ignore",
+                                label="📥 Descargar Transcripción (.txt / Markdown)",
                                 data=ocr_result,
                                 file_name=f"{Path(ai_f.name).stem}_OCR.md",
                                 mime="text/markdown"
@@ -1146,7 +1190,8 @@ with tabs[4]:
                             summary_res = gemini_summarize_pdf(ai_bytes, summary_type=type_code)
                             st.markdown(summary_res)
                             st.download_button(
-                                "📥 Descargar Resumen (.md)",
+                                on_click="ignore",
+                                label="📥 Descargar Resumen (.md)",
                                 data=summary_res,
                                 file_name=f"{Path(ai_f.name).stem}_resumen.md",
                                 mime="text/markdown"
@@ -1190,7 +1235,8 @@ with tabs[4]:
                             trans_res = gemini_translate_pdf_text(ai_bytes, target_language=target_lang)
                             st.markdown(trans_res)
                             st.download_button(
-                                "📥 Descargar Traducción (.md)",
+                                on_click="ignore",
+                                label="📥 Descargar Traducción (.md)",
                                 data=trans_res,
                                 file_name=f"{Path(ai_f.name).stem}_traducido_{target_lang}.md",
                                 mime="text/markdown"

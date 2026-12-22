@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, "Segoe UI", Arial, sans-serif; background: #0f1720; color: #e6edf3; border-radius: 10px; }
+  .barra { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 14px; background: #17212c; }
+  .barra .estado { flex: 1; font-size: 13px; color: #a9b8c6; min-width: 200px; }
+  button { font: inherit; font-size: 13px; color: #e6edf3; background: #263545; border: 1px solid #38495b; border-radius: 6px; padding: 5px 9px; cursor: pointer; }
+  button:hover { background: #31465b; }
+  button:focus-visible { outline: 2px solid #6cb2ee; outline-offset: 1px; }
+  button.principal { background: #2e7d32; border-color: #2e7d32; font-weight: 600; padding: 7px 14px; }
+  button:disabled { opacity: .45; cursor: default; }
+  .grilla { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; padding: 14px; max-height: 620px; overflow-y: auto; }
+  .hoja { background: #1c2834; border: 2px solid transparent; border-radius: 8px; padding: 8px; cursor: grab; user-select: none; }
+  .hoja.arrastrando { opacity: .35; }
+  .hoja.destino { border-color: #3b8ed0; }
+  .hoja.eliminada .mini { opacity: .2; }
+  .mini { height: 150px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  .mini img { max-width: 130px; max-height: 145px; background: #fff; pointer-events: none; transition: transform .15s; }
+  .pie { text-align: center; font-size: 12px; margin: 6px 0; color: #a9b8c6; }
+  .acciones { display: flex; justify-content: center; gap: 4px; }
+</style>
+</head>
+<body>
+<div class="barra">
+  <span class="estado" id="estado" aria-live="polite"></span>
+  <button id="restablecer">Restablecer</button>
+  <button id="aplicar" class="principal">Aplicar cambios</button>
+</div>
+<div class="grilla" id="grilla"></div>
+<script>
+  const enviar = (type, datos) => window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type }, datos), "*");
+  const grilla = document.getElementById("grilla");
+  let docId = null, minis = [], hojas = [], arrastrada = null;
+
+  const iniciales = () => minis.map((_, i) => ({ p: i, giro: 0, fuera: false }));
+  const quedan = () => hojas.filter(h => !h.fuera);
+
+  function boton(texto, titulo, accion, inactivo) {
+    const b = document.createElement("button");
+    b.textContent = texto; b.title = titulo; b.setAttribute("aria-label", titulo);
+    b.onclick = accion; b.disabled = !!inactivo;
+    return b;
+  }
+
+  function mover(desde, hasta) {
+    if (hasta < 0 || hasta >= hojas.length || desde === hasta) return;
+    hojas.splice(hasta, 0, hojas.splice(desde, 1)[0]);
+    dibujar();
+  }
+
+  function dibujar() {
+    grilla.replaceChildren(...hojas.map((h, i) => {
+      const n = h.p + 1;
+      const div = document.createElement("div");
+      div.className = "hoja" + (h.fuera ? " eliminada" : "");
+      div.draggable = true;
+      div.ondragstart = e => { arrastrada = i; div.classList.add("arrastrando"); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", String(i)); };
+      div.ondragend = () => { arrastrada = null; div.classList.remove("arrastrando"); };
+      div.ondragover = e => { if (arrastrada !== null) { e.preventDefault(); div.classList.add("destino"); } };
+      div.ondragleave = () => div.classList.remove("destino");
+      div.ondrop = e => { e.preventDefault(); if (arrastrada !== null) mover(arrastrada, i); };
+
+      const mini = document.createElement("div");
+      mini.className = "mini";
+      const img = document.createElement("img");
+      img.src = minis[h.p]; img.alt = "Página " + n;
+      img.style.transform = `rotate(${h.giro}deg)`;
+      mini.append(img);
+      const pie = document.createElement("div");
+      pie.className = "pie";
+      pie.textContent = h.fuera ? `Página ${n} (se eliminará)` : `Página ${n}`;
+      const acc = document.createElement("div");
+      acc.className = "acciones";
+      acc.append(
+        boton("◀", `Mover página ${n} antes`, () => mover(i, i - 1), i === 0),
+        boton("▶", `Mover página ${n} después`, () => mover(i, i + 1), i === hojas.length - 1),
+        boton("↻", `Girar página ${n}`, () => { h.giro = (h.giro + 90) % 360; dibujar(); }),
+        boton(h.fuera ? "↩" : "✕", (h.fuera ? "Recuperar" : "Eliminar") + ` página ${n}`, () => { h.fuera = !h.fuera; dibujar(); })
+      );
+      div.append(mini, pie, acc);
+      return div;
+    }));
+    const cambio = hojas.some((h, i) => h.p !== i || h.giro || h.fuera);
+    const k = quedan().length;
+    document.getElementById("estado").textContent =
+      `${k} de ${minis.length} páginas. Arrastra las miniaturas o usa las flechas.`;
+    document.getElementById("aplicar").disabled = !cambio || !k;
+    document.getElementById("restablecer").disabled = !cambio;
+    enviar("streamlit:setFrameHeight", { height: Math.min(document.body.scrollHeight, 690) });
+  }
+
+  document.getElementById("restablecer").onclick = () => { hojas = iniciales(); dibujar(); };
+  document.getElementById("aplicar").onclick = () => enviar("streamlit:setComponentValue", {
+    dataType: "json", value: { doc_id: docId, orden: quedan().map(h => [h.p, h.giro]), marca: Date.now() }
+  });
+
+  window.addEventListener("message", e => {
+    if (!e.data || e.data.type !== "streamlit:render") return;
+    const a = e.data.args;
+    if (a.doc_id === docId) return;
+    docId = a.doc_id; minis = a.miniaturas; hojas = iniciales();
+    dibujar();
+  });
+  enviar("streamlit:componentReady", { apiVersion: 1 });
+</script>
+</body>
+</html>

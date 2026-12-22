@@ -319,7 +319,7 @@ def test_ui_convierte_dxf(app, plano, tmp_path, formato):
         except cad.LibreDWGNoDisponible as e:
             pytest.skip(str(e))
     por_key(app.file_uploader, "converter_uploader").set_value(
-        ("plano.dxf", plano.read_bytes(), "image/vnd.dxf")).run()
+        [("plano.dxf", plano.read_bytes(), "image/vnd.dxf")]).run()
     sel = next(s for s in app.selectbox if s.label.startswith("Convertir plano"))
     sel.set_value(next(o for o in sel.options if formato in o)).run()
     por_key(app.button, "btn_run_conversion").click().run()
@@ -333,7 +333,7 @@ def test_ui_convierte_dwg_a_dxf(app, plano, tmp_path):
     except cad.LibreDWGNoDisponible as e:
         pytest.skip(str(e))
     por_key(app.file_uploader, "converter_uploader").set_value(
-        ("plano.dwg", dwg.read_bytes(), "image/vnd.dwg")).run()
+        [("plano.dwg", dwg.read_bytes(), "image/vnd.dwg")]).run()
     sel = next(s for s in app.selectbox if s.label.startswith("Convertir plano"))
     sel.set_value(next(o for o in sel.options if "(.dxf)" in o)).run()
     por_key(app.button, "btn_run_conversion").click().run()
@@ -349,7 +349,7 @@ def test_ui_grosor_cad(app, plano, monkeypatch, opcion, esperado):
         Path(salida).write_bytes(b"%PDF")
     monkeypatch.setattr(cad, "dxf_to_pdf", espia)
     por_key(app.file_uploader, "converter_uploader").set_value(
-        ("plano.dxf", plano.read_bytes(), "image/vnd.dxf")).run()
+        [("plano.dxf", plano.read_bytes(), "image/vnd.dxf")]).run()
     sel = next(s for s in app.selectbox if s.label.startswith("Grosor"))
     sel.set_value(next(o for o in sel.options if opcion in o)).run()
     por_key(app.button, "btn_run_conversion").click().run()
@@ -385,3 +385,304 @@ def test_ui_modo_word(app, monkeypatch):
     boton(app, "Restaurar Texto").click().run()
     assert "PAGINA DOS" in area().value and "EDITADA" not in area().value
     assert not app.exception
+
+
+# ================================================================ Fase 2
+def test_montos_chilenos_a_numero():
+    n = lambda t, f="cl": (pat.parse_number(t, f) or (None,))[0]
+    assert n("1.250.000") == 1250000 and n("$ 1.250.000") == 1250000 and n("1.250") == 1250
+    assert n("1.234,56") == 1234.56 and n("12,5") == 12.5 and n("3.5") == 3.5 and n("0,75") == 0.75
+    assert n("(1.200)") == -1200 and n("-450") == -450 and n("$-1.200") == -1200 and n("0") == 0
+    assert n("12,5%") == pytest.approx(0.125)
+    assert n("1,234.56", "us") == 1234.56 and n("1,250", "us") == 1250
+    for texto in ("12.345.678-9", "22-12-2026", "22/12/2026", "00123", "+56 9 1234", "UF 3.200", "A-12",
+                  "1.25.000", "", "-", "$", "1234567890123456", "1,234.56"):
+        assert pat.parse_number(texto) is None, texto
+    assert pat.parse_number("1.250", "texto") is None
+    assert pat.parse_number("45231")[1] == "0"  # un N° de OT no lleva separador de miles
+
+
+def test_excel_suma_montos_y_no_crea_formulas(tmp_path):
+    import openpyxl
+    filas = [["Ítem", "RUT", "Monto"], ["Filtro", "12.345.678-9", "$ 1.250.000"], ["=1+1", "00123", "850.500"]]
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for r, fila in enumerate(filas):
+        for c, texto in enumerate(fila):
+            celda = pymupdf.Rect(50 + c * 150, 50 + r * 30, 200 + c * 150, 80 + r * 30)
+            page.draw_rect(celda)
+            page.insert_text((celda.x0 + 5, celda.y0 + 20), texto)
+    doc.save(tmp_path / "t.pdf")
+    pat.pdf_to_excel(tmp_path / "t.pdf", tmp_path / "t.xlsx")
+    ws = openpyxl.load_workbook(tmp_path / "t.xlsx").active
+    datos = [[c.value for c in f] for f in ws.iter_rows(min_row=2)]
+    assert datos == [["Ítem", "RUT", "Monto"], ["Filtro", "12.345.678-9", 1250000], ["=1+1", "00123", 850500]]
+    assert ws["A4"].data_type == "s"
+
+
+def palabras_visibles(ruta, pagina=0):
+    """Texto con su caja tal como se ve, más la dirección de lectura en pantalla."""
+    page = pymupdf.open(ruta)[pagina]
+    for b in page.get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            d = pymupdf.Point(l["dir"]) * pymupdf.Matrix(page.rotation_matrix.a, page.rotation_matrix.b,
+                                                         page.rotation_matrix.c, page.rotation_matrix.d, 0, 0)
+            caja = (pymupdf.Rect(l["bbox"]) * page.rotation_matrix).normalize()
+            yield "".join(s["text"] for s in l["spans"]), caja, (round(d.x), round(d.y)), page.rect
+
+
+@pytest.mark.parametrize("rot", [0, 90, 180, 270])
+def test_numeracion_derecha_en_paginas_rotadas(tmp_path, rot):
+    (tmp_path / "a.pdf").write_bytes(crear_pdf(["x"], rot))
+    pat.add_page_numbers(tmp_path / "a.pdf", tmp_path / "n.pdf", position="bottom_right")
+    _, caja, direccion, hoja = next(x for x in palabras_visibles(tmp_path / "n.pdf") if "Página 1 de 1" in x[0])
+    assert direccion == (1, 0)
+    assert hoja.width - 45 < caja.x1 < hoja.width and hoja.height - 50 < caja.y1 < hoja.height
+
+
+@pytest.mark.parametrize("rot", [0, 90])
+def test_marca_de_agua_centrada(tmp_path, rot):
+    (tmp_path / "a.pdf").write_bytes(crear_pdf(["x"], rot))
+    pat.watermark_pdf(tmp_path / "a.pdf", tmp_path / "m.pdf", text="CONFIDENCIAL", angle=0)
+    _, caja, direccion, hoja = next(x for x in palabras_visibles(tmp_path / "m.pdf") if "CONFID" in x[0])
+    assert direccion == (1, 0)
+    assert abs((caja.x0 + caja.x1) / 2 - hoja.width / 2) < 5 and abs((caja.y0 + caja.y1) / 2 - hoja.height / 2) < 15
+
+
+@pytest.mark.parametrize("rot", [0, 90, 180, 270])
+def test_recorte_segun_lo_que_se_ve(tmp_path, rot):
+    datos = crear_pdf(["x"], rot)
+    (tmp_path / "a.pdf").write_bytes(datos)
+    for origen, destino in (("a", "b"), ("b", "c")):  # dos veces: el segundo parte del primero
+        pat.crop_pdf(tmp_path / f"{origen}.pdf", tmp_path / f"{destino}.pdf", (30, 10, 0, 0))
+    entero, recortado = render(datos), render((tmp_path / "c.pdf").read_bytes())
+    esperado = entero.crop((60, 20, entero.width, entero.height))
+    assert recortado.size == esperado.size
+    assert diferencia(recortado, esperado) < 1
+
+
+def test_rangos_de_paginas_claros():
+    assert pat.expand_page_ranges("1-3, 5; 8-99", 9) == [1, 2, 3, 5, 8, 9]
+    for malo in ("1-", "a", "", "3-1", "12", "0"):
+        with pytest.raises(ValueError):
+            pat.expand_page_ranges(malo, 9)
+
+
+def test_no_se_pueden_eliminar_todas(tmp_path):
+    (tmp_path / "a.pdf").write_bytes(crear_pdf(["1", "2"]))
+    with pytest.raises(ValueError, match="todas"):
+        pat.remove_pages(tmp_path / "a.pdf", [1, 2], tmp_path / "b.pdf")
+
+
+def test_foto_de_celular_queda_derecha(tmp_path):
+    from converters.image_converter import convert_image
+    from converters.pdf_converter import images_to_pdf
+    img = Image.new("RGB", (400, 200), "white")
+    exif = Image.Exif()
+    exif[274] = 6
+    img.save(tmp_path / "f.jpg", exif=exif)
+    images_to_pdf([tmp_path / "f.jpg"], tmp_path / "f.pdf")
+    r = pymupdf.open(tmp_path / "f.pdf")[0].rect
+    assert r.height > r.width
+    assert Image.open(convert_image(tmp_path / "f.jpg", "png", tmp_path / "f.png")).size == (200, 400)
+    images_to_pdf([tmp_path / "f.jpg"], tmp_path / "c.pdf", page_size="carta")
+    assert pymupdf.open(tmp_path / "c.pdf")[0].rect == pymupdf.Rect(0, 0, 612, 792)
+
+
+def test_lamina_con_error_no_se_informa_como_vacia(plano, tmp_path, monkeypatch):
+    from ezdxf.addons.drawing import Frontend
+
+    def falla(*a, **k):
+        raise RuntimeError("bloque dañado")
+    monkeypatch.setattr(Frontend, "draw_layout", falla)
+    avisos = []
+    cad.dxf_to_pdf(plano, tmp_path / "p.pdf", progress_callback=avisos.append)
+    assert any(a.startswith("Advertencia") and "bloque dañado" in a for a in avisos)
+    assert "ERROR" in pymupdf.open(tmp_path / "p.pdf")[0].get_text()
+
+
+def figura_trazo(**kw):
+    return {"tipo": "trazo", "matriz": [1, 0, 0, 1, 100, 100], "opacidad": 1, "borde": None, "relleno": None,
+            "grosor": 0, "punteado": None, "extremo": "butt", "union": "miter",
+            "trazado": [["M", -50, -20], ["L", 50, -20], ["L", 50, 20], ["L", -50, 20], ["Z"]], **kw}
+
+
+@pytest.mark.parametrize("rot", [0, 90, 180, 270])
+def test_figuras_del_editor_son_vectores_en_su_lugar(rot):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.set_rotation(rot)
+    ed.apply_editor_figures(page, [
+        figura_trazo(relleno="#ff0000"),
+        {"tipo": "texto", "matriz": [1, 0, 0, 1, 200, 300], "opacidad": 1, "fuente": "helvetica", "color": "#0000ff",
+         "negrita": True, "cursiva": False, "subrayado": False, "tamano": 20,
+         "lineas": [{"texto": "Revisión ñ", "x": -50, "y": 5, "ancho": 100}]}])
+    img = render(doc.tobytes())
+    assert img.getpixel((60, 85)) == (255, 0, 0) and img.getpixel((140, 115)) == (255, 0, 0)
+    assert img.getpixel((40, 100)) == (255, 255, 255) and img.getpixel((100, 130)) == (255, 255, 255)
+    assert page.get_images() == [] and "Revisión ñ" in page.get_text()
+
+
+def test_figura_girada_y_resaltador():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    # giro de 90° en pantalla: el rectángulo ancho queda alto
+    ed.apply_editor_figures(page, [figura_trazo(relleno="rgba(255, 235, 59, 0.4)", matriz=[0, 1, -1, 0, 100, 100])])
+    img = render(doc.tobytes())
+    assert img.getpixel((100, 60))[2] < 200 and img.getpixel((60, 100)) == (255, 255, 255)
+    assert img.getpixel((100, 60))[0] == 255
+
+
+# ================================================================ Fase 3
+from converters import ocr, office_converter, universal
+
+
+def escaneo(textos):
+    doc = pymupdf.open(stream=crear_pdf(textos))
+    salida = pymupdf.open()
+    for page in doc:
+        pix = page.get_pixmap(dpi=200)
+        nueva = salida.new_page(width=page.rect.width, height=page.rect.height)
+        nueva.insert_image(nueva.rect, stream=pix.tobytes("png"))
+    return salida.tobytes()
+
+
+def test_ocr_hace_buscable_un_escaneo(tmp_path):
+    datos = escaneo(["Mantención de climatización N 4521", "Señor Muñoz"])
+    (tmp_path / "e.pdf").write_bytes(datos)
+    assert pymupdf.open(stream=datos)[0].get_text().strip() == ""
+    assert ocr.ocr_pdf(tmp_path / "e.pdf", tmp_path / "o.pdf") == 2
+    doc = pymupdf.open(tmp_path / "o.pdf")
+    assert "Mantención de climatización" in doc[0].get_text() and "Muñoz" in doc[1].get_text()
+    caja = doc[0].search_for("climatización")[0]
+    real = pymupdf.open(stream=crear_pdf(["Mantención de climatización N 4521"]))[0].search_for("climatización")[0]
+    assert abs(caja.x0 - real.x0) < 4 and abs(caja.y1 - real.y1) < 8
+    assert diferencia(render(datos), render((tmp_path / "o.pdf").read_bytes())) < 0.5  # se ve igual
+    ocr.ocr_to_text(tmp_path / "e.pdf", tmp_path / "o.txt")
+    assert "Muñoz" in (tmp_path / "o.txt").read_text(encoding="utf-8")
+
+
+def test_ocr_en_pagina_rotada(tmp_path):
+    doc = pymupdf.open(stream=crear_pdf(["Equipo rotado"]))
+    pix = doc[0].get_pixmap(matrix=pymupdf.Matrix(3, 3).prerotate(-90))
+    esc = pymupdf.open()
+    page = esc.new_page(width=842, height=595)
+    page.insert_image(page.rect, stream=pix.tobytes("png"))
+    page.set_rotation(90)
+    esc.save(tmp_path / "r.pdf")
+    assert ocr.ocr_pdf(tmp_path / "r.pdf", tmp_path / "o.pdf") == 1
+    texto, caja, direccion, hoja = next(x for x in palabras_visibles(tmp_path / "o.pdf") if "Equipo" in x[0])
+    assert "Equipo rotado" in texto and direccion == (1, 0)
+    assert abs(caja.x0 - 60) < 6 and 80 < caja.y1 < 112
+
+
+def test_ocr_no_toca_paginas_con_texto(tmp_path):
+    (tmp_path / "a.pdf").write_bytes(crear_pdf(["Un documento que ya tiene texto"]))
+    assert ocr.ocr_pdf(tmp_path / "a.pdf", tmp_path / "o.pdf") == 0
+
+
+def documentos_office(carpeta):
+    import openpyxl
+    import pptx
+    d = docx.Document()
+    d.add_paragraph("Informe de mantención")
+    d.save(carpeta / "a.docx")
+    w = openpyxl.Workbook()
+    for c in range(1, 31):
+        w.active.cell(1, c, f"Columna{c}")
+    w.save(carpeta / "a.xlsx")
+    p = pptx.Presentation()
+    p.slides.add_slide(p.slide_layouts[0]).shapes.title.text = "Presentación"
+    p.save(carpeta / "a.pptx")
+
+
+@pytest.mark.skipif(not office_converter.get_soffice_path(), reason="LibreOffice no instalado")
+def test_office_a_pdf(tmp_path):
+    documentos_office(tmp_path)
+    esperado = {"docx": "Informe de mantención", "xlsx": "Columna30", "pptx": "Presentación"}
+    for ext, texto in esperado.items():
+        r = universal.convertir(tmp_path / f"a.{ext}", tmp_path / ext, "pdf", {"una_pagina_por_hoja": True})
+        doc = pymupdf.open(r)
+        assert len(doc) == 1 and texto in doc[0].get_text()
+    r = universal.convertir(tmp_path / "a.xlsx", tmp_path / "x2", "pdf", {"una_pagina_por_hoja": False})
+    assert len(pymupdf.open(r)) > 1
+
+
+def test_reorganizar_paginas():
+    datos = crear_pdf(["UNO", "DOS", "TRES"])
+    doc = pymupdf.open(stream=pat.reorganize_pages(datos, [(2, 0), (0, 90)]))
+    assert [p.get_text().split()[0] for p in doc] == ["TRES", "UNO"]
+    assert [p.rotation for p in doc] == [0, 90]
+    for malo in ([], [(5, 0)], [(0, 0), (0, 0)]):
+        with pytest.raises(ValueError):
+            pat.reorganize_pages(datos, malo)
+
+
+def test_destinos_segun_archivos():
+    assert list(universal.destinos([".dwg", ".dxf"])) == ["pdf"]
+    assert "dwg" in universal.destinos([".DXF"]) and "dwg" not in universal.destinos([".dwg"])
+    assert universal.destinos([".pdf", ".png"]) == {} and universal.destinos([".exe"]) == {}
+
+
+def descarga(app):
+    return next(d for d in app.get("download_button") if "Descargar" in d.proto.label)
+
+
+def test_ui_convierte_por_lotes_e_informa_errores(app):
+    por_key(app.file_uploader, "converter_uploader").set_value([
+        ("informe.pdf", crear_pdf(["ENERO"]), "application/pdf"),
+        ("informe.pdf", crear_pdf(["FEBRERO"]), "application/pdf"),
+        ("roto.pdf", b"esto no es un pdf", "application/pdf")]).run()
+    sel = next(s for s in app.selectbox if s.label == "Convertir PDF a:")
+    sel.set_value(next(o for o in sel.options if "Texto Plano" in o)).run()
+    por_key(app.button, "btn_run_conversion").click().run()
+    assert not app.exception
+    assert any("2 de 3" in s.value for s in app.success)
+    assert len(app.error) == 1 and "roto.pdf" in app.error[0].value
+    assert "archivos_convertidos.zip" in descarga(app).proto.label
+
+
+def test_ui_combina_imagenes(app, monkeypatch):
+    visto = []
+    from converters import pdf_converter
+    original = pdf_converter.images_to_pdf
+
+    def espia(rutas, salida, **kw):
+        r = original(rutas, salida, **kw)
+        visto.append(len(pymupdf.open(r)))
+        return r
+    monkeypatch.setattr(pdf_converter, "images_to_pdf", espia)
+    buf = io.BytesIO()
+    Image.new("RGB", (50, 50)).save(buf, "PNG")
+    por_key(app.file_uploader, "converter_uploader").set_value(
+        [(f"{n}.png", buf.getvalue(), "image/png") for n in "abc"]).run()
+    por_key(app.button, "btn_run_conversion").click().run()
+    assert not app.exception and visto == [3]
+
+
+def test_ui_rechaza_mezcla_de_tipos(app):
+    por_key(app.file_uploader, "converter_uploader").set_value(
+        [("a.pdf", crear_pdf(["x"]), "application/pdf"), ("a.dxf", b"0", "image/vnd.dxf")]).run()
+    assert any("distinto tipo" in w.value for w in app.warning)
+
+
+def test_ui_rango_mal_escrito_no_rompe(app):
+    modo = next(r for r in app.radio if r.label == "Herramienta:")
+    modo.set_value(next(o for o in modo.options if "Dividir" in o)).run()
+    por_key(app.file_uploader, "split_file").set_value(("a.pdf", crear_pdf(["x"]), "application/pdf")).run()
+    next(t for t in app.text_input if "rangos" in t.label).set_value("1-, a").run()
+    boton(app, "Dividir PDF").click().run()
+    assert not app.exception and any("No se entiende" in e.value for e in app.error)
+
+
+def test_ui_clave_de_acceso(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    monkeypatch.setenv("APP_PASSWORD", "clave-ñ")
+    at = AppTest.from_file(str(RAIZ / "web_app.py"), default_timeout=90).run()
+    assert not at.tabs and not at.file_uploader
+    at.text_input[0].set_value("mala")
+    at.button[0].click().run()
+    assert not at.tabs and at.error[0].value == "Clave incorrecta."
+    at.text_input[0].set_value("clave-ñ")
+    at.button[0].click().run()
+    assert at.tabs and not at.exception

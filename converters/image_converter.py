@@ -1,5 +1,5 @@
 ﻿from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageOps
 
 def convert_image(input_image_path, target_format="png", output_path=None, quality=95, progress_callback=None):
     """
@@ -21,7 +21,8 @@ def convert_image(input_image_path, target_format="png", output_path=None, quali
     if progress_callback:
         progress_callback(f"Procesando imagen {input_image_path.name} -> {target_format.upper()}...")
         
-    with Image.open(input_image_path) as img:
+    with Image.open(input_image_path) as original:
+        img = ImageOps.exif_transpose(original)
         # Formatos que no soportan transparencia alfa (como JPEG)
         if target_format in ["jpg", "jpeg", "bmp"]:
             if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
