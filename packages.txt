@@ -1,0 +1,5 @@
+libreoffice-writer
+libreoffice-calc
+libreoffice-impress
+fonts-liberation
+fonts-crosextra-carlito
